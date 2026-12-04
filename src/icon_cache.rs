@@ -396,11 +396,6 @@ fn try_steam_fallback(
     None
 }
 
-#[allow(dead_code)]
-fn fetch_or_load_cached(cache_dir: &Path, app_id: &str) -> FetchResult {
-    fetch_or_load_cached_with_meta(cache_dir, app_id, None)
-}
-
 fn fetch_or_load_cached_with_meta(
     cache_dir: &Path,
     app_id: &str,
@@ -563,7 +558,7 @@ mod tests {
         let none_path = dir.join(format!("{}.none", PETIT_PLANET_APP_ID));
         std::fs::write(&none_path, b"").unwrap();
 
-        let res = fetch_or_load_cached(&dir, PETIT_PLANET_APP_ID);
+        let res = fetch_or_load_cached_with_meta(&dir, PETIT_PLANET_APP_ID, None);
         assert_eq!(res.app_id, PETIT_PLANET_APP_ID);
         assert!(res.png_bytes.as_deref() == Some(PETIT_PLANET_ICON_PNG));
         assert!(!res.retryable);

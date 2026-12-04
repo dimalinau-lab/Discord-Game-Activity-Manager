@@ -65,15 +65,14 @@ struct ActiveGame {
     name: String,
     exe_name: String,
     app_id: String,
-    #[allow(dead_code)]
-    window_title: String,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum AppMode {
     SingleGame,  // 1: Запустить 1 игру через поиск
     RandomBatch, // 2: Случайные игры (Рандом)
-    Settings,    // 3: Настройки
+    Quests,      // 3: Квесты Discord
+    Settings,    // 4: Настройки
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -88,6 +87,14 @@ enum GameSortMode {
     NameDesc,
     FavoritesFirst,
     DetectableExeFirst,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum QuestFilter {
+    All,
+    Available,
+    Video,
+    Play,
 }
 
 mod i18n;
@@ -407,8 +414,6 @@ impl ProcessJob {
 struct RunningProcess {
     game: ActiveGame,
     child: Child,
-    #[allow(dead_code)]
-    stub_path: PathBuf,
 }
 
 struct GameFarmerApp {
@@ -430,6 +435,7 @@ struct GameFarmerApp {
     all_games: Vec<DbGame>,
     search_query: String,
     last_search_query: String,
+    focus_search_requested: bool,
     filtered_indices: Vec<usize>,
     icon_cache: icon_cache::IconCache,
     detectable_sync_rx: Option<std::sync::mpsc::Receiver<db_sync::DetectableSyncEvent>>,
@@ -458,6 +464,7 @@ struct GameFarmerApp {
     // Циклическая ротация Discord IPC внутри запущенной пачки
     current_ipc_index: usize,
     last_ipc_rotation: Instant,
+    last_ipc_keepalive: Instant,
 
     // Журнал
     logs: Vec<String>,
@@ -468,12 +475,22 @@ struct GameFarmerApp {
     // IPC клиент Discord Rich Presence
     discord_ipc: DiscordIpc,
 
-    // Автоматический Heartbeat для квестов Discord
+    // Автоматический Heartbeat для квестов Discord и вкладка «Квесты»
     discord_token: Option<String>,
     quest_stop_signal: Option<Arc<AtomicBool>>,
     quest_log_sender: std::sync::mpsc::Sender<String>,
     quest_log_receiver: std::sync::mpsc::Receiver<String>,
     active_quest_status: Option<String>,
+    active_quest_id: Option<String>,
+    quests_list: Vec<quest_api::DiscordQuestItem>,
+    quests_loading: bool,
+    quests_error: Option<String>,
+    quests_enrolling_id: Option<String>,
+    quests_filter: QuestFilter,
+    quests_hide_completed: bool,
+    batch_video_running: bool,
+    quests_event_tx: std::sync::mpsc::Sender<quest_api::QuestsSyncEvent>,
+    quests_event_rx: std::sync::mpsc::Receiver<quest_api::QuestsSyncEvent>,
     anti_pause_active: bool,
 
     // Автообновление
@@ -499,13 +516,15 @@ impl Default for GameFarmerApp {
         let all_games = db_sync::load_initial_games(GAMES_DB_RAW, clean_game_name);
         let total_db_count = all_games.len();
 
+        let init_t = get_i18n(loaded_settings.language);
         let logs = vec![format!(
-            "[{}] База Discord: {} игр загружена. Готово к работе.",
+            "[{}] {}",
             Local::now().format("%H:%M:%S"),
-            total_db_count
+            init_t.log_db_loaded.replace("{1}", &total_db_count.to_string())
         )];
 
         let (quest_log_sender, quest_log_receiver) = std::sync::mpsc::channel();
+        let (quests_event_tx, quests_event_rx) = std::sync::mpsc::channel();
 
         Self {
             job_object: ProcessJob::new(),
@@ -519,6 +538,7 @@ impl Default for GameFarmerApp {
             all_games,
             search_query: String::new(),
             last_search_query: String::new(),
+            focus_search_requested: false,
             filtered_indices: Vec::new(),
             icon_cache: icon_cache::IconCache::new(db_sync::load_cached_icon_meta()),
             detectable_sync_rx: None,
@@ -537,6 +557,7 @@ impl Default for GameFarmerApp {
             running_processes: Vec::new(),
             current_ipc_index: 0,
             last_ipc_rotation: Instant::now(),
+            last_ipc_keepalive: Instant::now(),
             logs,
             minimize_to_tray: loaded_settings.minimize_to_tray,
             is_quitting: false,
@@ -545,11 +566,21 @@ impl Default for GameFarmerApp {
             tray_manager: None,
             single_instance: None,
             discord_ipc: DiscordIpc::new(),
-            discord_token: quest_api::extract_discord_token(),
+            discord_token: None,
             quest_stop_signal: None,
             quest_log_sender,
             quest_log_receiver,
             active_quest_status: None,
+            active_quest_id: None,
+            quests_list: Vec::new(),
+            quests_loading: false,
+            quests_error: None,
+            quests_enrolling_id: None,
+            quests_filter: QuestFilter::All,
+            quests_hide_completed: false,
+            batch_video_running: false,
+            quests_event_tx,
+            quests_event_rx,
             anti_pause_active: anti_pause::is_anti_pause_installed(),
             updater,
             saved_settings: loaded_settings,
@@ -859,7 +890,15 @@ impl GameFarmerApp {
             ipc_for_quit.clear_activity_and_wait(Duration::from_millis(300));
             std::process::exit(0);
         });
-        match tray::TrayManager::new(ICON_RGBA, 64, 64, ctx, main_hwnd, on_hidden_quit) {
+        match tray::TrayManager::new(
+            ICON_RGBA,
+            64,
+            64,
+            ctx,
+            main_hwnd,
+            self.language,
+            on_hidden_quit,
+        ) {
             Ok(tm) => {
                 self.tray_manager = Some(tm);
             }
@@ -892,8 +931,165 @@ impl GameFarmerApp {
         cmd.env("DGF_ICON_FG", format!("{},{},{}", fg.r(), fg.g(), fg.b()));
     }
 
-    fn start_detectable_sync(&mut self, ctx: egui::Context) {
+    pub(crate) fn start_detectable_sync(&mut self, ctx: egui::Context) {
+        if self.detectable_sync_rx.is_some() {
+            return;
+        }
         self.detectable_sync_rx = Some(db_sync::spawn_detectable_sync(ctx));
+    }
+
+    pub(crate) fn start_quests_sync(&mut self, ctx: egui::Context) {
+        if self.quests_loading {
+            return;
+        }
+        self.quests_loading = true;
+        self.quests_error = None;
+        let cached_token = self.discord_token.clone();
+        let tx = self.quests_event_tx.clone();
+        let rx = quest_api::spawn_quests_sync(cached_token, ctx.clone());
+        std::thread::spawn(move || {
+            if let Ok(ev) = rx.recv() {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(crate) fn accept_discord_quest(&mut self, quest_id: String, ctx: egui::Context) {
+        let Some(token) = self.discord_token.clone() else {
+            return;
+        };
+        if self.quests_enrolling_id.is_some() {
+            return;
+        }
+        self.quests_enrolling_id = Some(quest_id.clone());
+        quest_api::spawn_enroll_quest(token, quest_id, ctx, self.quests_event_tx.clone());
+    }
+
+    pub(crate) fn launch_discord_quest(
+        &mut self,
+        quest: quest_api::DiscordQuestItem,
+        run_video: bool,
+        ctx: egui::Context,
+    ) {
+        if run_video {
+            let Some(ref vtask) = quest.video_task else {
+                return;
+            };
+            let rem_secs = vtask.target_seconds.saturating_sub(vtask.current_seconds);
+            let needed_mins = (((rem_secs + 59) / 60) as u32 + 1).clamp(2, 120);
+            if self.interval_minutes < needed_mins {
+                self.interval_minutes = needed_mins;
+                let t = get_i18n(self.language);
+                self.add_log(&t.log_timer_extended.replace("{1}", &needed_mins.to_string()));
+            }
+
+            self.stop_all_active_games();
+            self.discord_ipc.clear_activity();
+            self.app_mode = AppMode::Quests;
+            self.active_quest_id = Some(quest.quest_id.clone());
+            self.is_running = true;
+            self.batch_video_running = false;
+            self.batch_started_at = Some(Instant::now());
+
+            let t = get_i18n(self.language);
+            self.add_log(&t.log_quest_video_started.replace("{1}", &quest.quest_name));
+
+            if let Some(token) = self.discord_token.clone() {
+                let stop_sig = Arc::new(AtomicBool::new(false));
+                self.quest_stop_signal = Some(Arc::clone(&stop_sig));
+                let log_tx = self.quest_log_sender.clone();
+                let ev_tx = self.quests_event_tx.clone();
+                quest_api::spawn_video_quest_worker(token, quest, stop_sig, log_tx, ev_tx, ctx);
+            }
+            return;
+        }
+
+        let Some(ref ptask) = quest.play_task else {
+            return;
+        };
+        let rem_secs = ptask.target_seconds.saturating_sub(ptask.current_seconds);
+        let needed_mins = (((rem_secs + 59) / 60) as u32 + 2).clamp(2, 120);
+        if self.interval_minutes < needed_mins {
+            self.interval_minutes = needed_mins;
+            let t = get_i18n(self.language);
+            self.add_log(&t.log_timer_extended.replace("{1}", &needed_mins.to_string()));
+        }
+
+        let target_app_id = if ptask.app_id.is_empty() {
+            quest.app_id.clone()
+        } else {
+            ptask.app_id.clone()
+        };
+
+        let matched = (!target_app_id.is_empty())
+            .then(|| {
+                self.all_games
+                    .iter()
+                    .find(|g| g.id == target_app_id && Self::is_detectable_win_exe(&g.exe))
+                    .or_else(|| self.all_games.iter().find(|g| g.id == target_app_id))
+            })
+            .flatten()
+            .or_else(|| {
+                let title_lower = quest.game_title.to_lowercase();
+                self.all_games.iter().find(|g| {
+                    !title_lower.is_empty()
+                        && g.name.to_lowercase() == title_lower
+                        && Self::is_detectable_win_exe(&g.exe)
+                })
+            })
+            .cloned();
+
+        let (g_name, g_exe, g_id) = match matched {
+            Some(g) => (g.name, g.exe, if g.id.is_empty() { target_app_id } else { g.id }),
+            None => (quest.game_title.clone(), String::new(), target_app_id),
+        };
+
+        self.launch_single_game_with_ctx(g_name, g_exe, g_id, Some(ctx), Some(quest.quest_id));
+        self.app_mode = AppMode::Quests;
+    }
+
+    pub(crate) fn launch_all_video_quests(&mut self, ctx: egui::Context) {
+        let Some(token) = self.discord_token.clone() else {
+            return;
+        };
+        let video_quests: Vec<quest_api::DiscordQuestItem> = self
+            .quests_list
+            .iter()
+            .filter(|q| !q.completed && q.has_video())
+            .cloned()
+            .collect();
+        if video_quests.is_empty() {
+            return;
+        }
+
+        let total_rem_secs: u64 = video_quests
+            .iter()
+            .filter_map(|q| q.video_task.as_ref())
+            .map(|vt| vt.target_seconds.saturating_sub(vt.current_seconds))
+            .sum();
+        let needed_mins = (((total_rem_secs + 59) / 60) as u32 + 2).clamp(2, 120);
+        if self.interval_minutes < needed_mins {
+            self.interval_minutes = needed_mins;
+        }
+
+        self.stop_all_active_games();
+        self.discord_ipc.clear_activity();
+        self.app_mode = AppMode::Quests;
+        self.is_running = true;
+        self.batch_video_running = true;
+        self.batch_started_at = Some(Instant::now());
+
+        let t = get_i18n(self.language);
+        self.add_log(
+            &t.log_all_videos_started.replace("{1}", &video_quests.len().to_string()),
+        );
+
+        let stop_sig = Arc::new(AtomicBool::new(false));
+        self.quest_stop_signal = Some(Arc::clone(&stop_sig));
+        let log_tx = self.quest_log_sender.clone();
+        let ev_tx = self.quests_event_tx.clone();
+        quest_api::spawn_all_video_quests_worker(token, video_quests, stop_sig, log_tx, ev_tx, ctx);
     }
 
     fn add_log(&mut self, text: &str) {
@@ -1028,6 +1224,8 @@ impl GameFarmerApp {
     /// Остановка ВСЕХ запущенных процессов без блокировки UI-потока
     fn stop_all_active_games(&mut self) {
         self.active_quest_status = None;
+        self.active_quest_id = None;
+        self.batch_video_running = false;
         if let Some(sig) = self.quest_stop_signal.take() {
             sig.store(true, Ordering::Relaxed);
         }
@@ -1046,9 +1244,22 @@ impl GameFarmerApp {
 
     /// Запуск одной конкретной игры на выбранное время
     fn launch_single_game(&mut self, name: String, exe: String, app_id: String) {
+        self.launch_single_game_with_ctx(name, exe, app_id, None, None);
+    }
+
+    fn launch_single_game_with_ctx(
+        &mut self,
+        name: String,
+        exe: String,
+        app_id: String,
+        ui_ctx: Option<egui::Context>,
+        explicit_quest_id: Option<String>,
+    ) {
         self.stop_all_active_games();
         self.discord_ipc.clear_activity();
         self.app_mode = AppMode::SingleGame;
+        self.active_quest_id = explicit_quest_id;
+        self.last_ipc_keepalive = Instant::now();
 
         let clean_title = if let Some(idx) = name.find('[') {
             name[..idx].trim().to_string()
@@ -1102,24 +1313,27 @@ impl GameFarmerApp {
                         name: clean_title.clone(),
                         exe_name: clean_exe.clone(),
                         app_id: app_id.clone(),
-                        window_title: clean_title.clone(),
                     },
                     child,
-                    stub_path: target_stub,
                 });
                 self.is_running = true;
                 self.batch_started_at = Some(Instant::now());
-                self.add_log(&format!(
-                    "Запущена игра '{}' на {} мин. (Процесс [PID {}] запущен скрытно в фоне, 0% CPU)",
-                    name, self.interval_minutes, child_pid
-                ));
+                let t = get_i18n(self.language);
+                self.add_log(
+                    &t.log_launched_single
+                        .replace("{1}", &name)
+                        .replace("{2}", &self.interval_minutes.to_string())
+                        .replace("{3}", &child_pid.to_string()),
+                );
 
                 // 2. Асинхронная проверка и запуск Heartbeat-воркера квеста в фоне (без задержки UI)
                 if !app_id.is_empty() {
                     let cached_token = self.discord_token.clone();
+                    let current_interval = self.interval_minutes;
                     let stop_sig = Arc::new(AtomicBool::new(false));
                     self.quest_stop_signal = Some(Arc::clone(&stop_sig));
                     let log_tx = self.quest_log_sender.clone();
+                    let ev_tx = self.quests_event_tx.clone();
                     std::thread::spawn(move || {
                         let Some(token) = cached_token.or_else(quest_api::extract_discord_token) else {
                             return;
@@ -1133,27 +1347,36 @@ impl GameFarmerApp {
                             }
                             if quest.completed {
                                 let _ = log_tx.send(format!(
-                                    "✨ Квест Discord '{}' уже завершен на 100%! Заберите награду в Discord.",
+                                    "✨ '{}' — 100%",
                                     quest.quest_name
                                 ));
                             } else {
+                                let rem_secs = quest.target_seconds.saturating_sub(quest.current_seconds);
+                                let needed_mins = (((rem_secs + 59) / 60) as u32 + 2).clamp(2, 120);
+                                if needed_mins > current_interval {
+                                    let _ = ev_tx.send(quest_api::QuestsSyncEvent::DurationHint {
+                                        needed_minutes: needed_mins,
+                                    });
+                                }
                                 let _ = log_tx.send(format!(
-                                    "🎯 Квест Discord '{}' активен! Включена авто-отправка прогресса (Heartbeat API, текущий: {}/{} сек).",
+                                    "🎯 '{}' ({}/{}s)",
                                     quest.quest_name, quest.current_seconds, quest.target_seconds
                                 ));
-                                let handle = quest_api::spawn_quest_heartbeat_worker(
+                                let handle = quest_api::spawn_quest_heartbeat_worker_with_events(
                                     token,
                                     quest,
                                     stop_sig,
                                     log_tx,
+                                    Some(ev_tx),
+                                    ui_ctx,
                                 );
                                 let _ = handle.join();
                             }
                         } else if let Some(un_quest_name) = quest_api::get_unenrolled_quest_name(&token, &app_id, &clean_title) {
                             if !stop_sig.load(Ordering::Relaxed) {
                                 let _ = log_tx.send(format!(
-                                    "⚠️ Внимание: Для игры '{}' есть квест в Discord ('{}'), но он еще не принят! Нажмите «Принять задание» в Discord и перезапустите таймер.",
-                                    clean_title, un_quest_name
+                                    "⚠️ '{}' — not enrolled",
+                                    un_quest_name
                                 ));
                             }
                         }
@@ -1258,10 +1481,8 @@ impl GameFarmerApp {
                             name: db_game.name.clone(),
                             exe_name: clean_exe,
                             app_id: db_game.id.clone(),
-                            window_title: db_game.name,
                         },
                         child,
-                        stub_path: target_stub,
                     });
                 }
                 Err(e) => {
@@ -1284,26 +1505,23 @@ impl GameFarmerApp {
 
         self.is_running = true;
         self.batch_started_at = Some(Instant::now());
-        self.add_log(&format!(
-            "Запущен рандом: {} игр параллельно на {} мин. Все процессы запущены скрытно в фоне (0% CPU, проверить можно в Диспетчере задач)",
-            self.running_processes.len(),
-            self.interval_minutes
-        ));
+        let t = get_i18n(self.language);
+        self.add_log(
+            &t.log_batch_started
+                .replace("{1}", &self.running_processes.len().to_string())
+                .replace("{2}", &self.interval_minutes.to_string()),
+        );
     }
 
     /// Завершение сессии или смена пачки по истечении времени
     fn handle_timer_finished(&mut self) {
         match self.app_mode {
-            AppMode::SingleGame | AppMode::Settings => {
-                let game_name = self.running_processes.first().map(|rp| rp.game.name.clone()).unwrap_or_default();
+            AppMode::SingleGame | AppMode::Quests | AppMode::Settings => {
                 self.stop_farming();
-                self.add_log(&format!(
-                    "Время вышло ({} мин). Игра '{}' остановлена. Сессия завершена, активность в Discord зафиксирована!",
-                    self.interval_minutes, game_name
-                ));
             }
             AppMode::RandomBatch => {
-                self.add_log("Время вышло! Ротация: выбор следующей пачки случайных игр...");
+                let t = get_i18n(self.language);
+                self.add_log(t.log_batch_rotated);
                 self.launch_random_batch();
             }
         }
@@ -1315,7 +1533,8 @@ impl GameFarmerApp {
         self.stop_all_active_games();
         self.discord_ipc.clear_activity();
         self.batch_started_at = None;
-        self.add_log("Все фоновые процессы и статус Discord остановлены.");
+        let t = get_i18n(self.language);
+        self.add_log(t.log_stopped_all);
     }
 
     /// Замена одной конкретной игры в запущенной пачке
@@ -1348,6 +1567,7 @@ impl GameFarmerApp {
             if let Some(parent) = target_stub.parent() {
                 cmd.current_dir(parent);
             }
+            self.configure_stub_icon_env(&mut cmd, &new_game.name, &new_game.id);
             cmd.arg(&new_game.name);
 
             if let Ok(new_child) = cmd.spawn() {
@@ -1363,16 +1583,24 @@ impl GameFarmerApp {
                         name: new_game.name.clone(),
                         exe_name: clean_exe,
                         app_id: new_game.id.clone(),
-                        window_title: new_game.name.clone(),
                     },
                     child: new_child,
-                    stub_path: target_stub,
                 });
 
-                self.add_log(&format!("Игра '{}' заменена на '{}' (PID {})", old_name, new_game.name, new_pid));
+                let t = get_i18n(self.language);
+                self.add_log(
+                    &t.log_batch_replaced
+                        .replace("{1}", &old_name)
+                        .replace("{2}", &new_game.name)
+                        .replace("{3}", &new_pid.to_string()),
+                );
 
-                if idx == self.current_ipc_index && !new_game.id.is_empty() {
-                    self.discord_ipc.set_activity(&new_game.id, &new_game.name, "In Game", Some(new_pid));
+                if idx == self.current_ipc_index {
+                    if !new_game.id.is_empty() {
+                        self.discord_ipc.set_activity(&new_game.id, &new_game.name, "In Game", Some(new_pid));
+                    } else {
+                        self.discord_ipc.clear_activity();
+                    }
                 }
             }
         }
@@ -1550,13 +1778,15 @@ impl eframe::App for GameFarmerApp {
                     self.all_games = merged;
                     self.last_search_query.clear();
                     self.icon_cache.update_remote_meta(icon_meta);
+                    let t = get_i18n(self.language);
                     if added_count > 0 {
-                        self.add_log(&format!(
-                            "База Discord обновлена: +{} новых игр (всего {}).",
-                            added_count, total
-                        ));
+                        self.add_log(
+                            &t.log_db_updated
+                                .replace("{1}", &added_count.to_string())
+                                .replace("{2}", &total.to_string()),
+                        );
                     } else {
-                        self.add_log(&format!("База Discord актуальна ({} игр).", total));
+                        self.add_log(&t.log_db_uptodate.replace("{1}", &total.to_string()));
                     }
                     self.detectable_sync_rx = None;
                 }
@@ -1567,6 +1797,126 @@ impl eframe::App for GameFarmerApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.detectable_sync_rx = None;
+                }
+            }
+        }
+
+        // Прием событий вкладки квестов и фоновой проверки токена
+        while let Ok(ev) = self.quests_event_rx.try_recv() {
+            match ev {
+                quest_api::QuestsSyncEvent::Loaded { token, quests } => {
+                    self.quests_loading = false;
+                    if let Some(tok) = token {
+                        self.discord_token = Some(tok);
+                    }
+                    match quests {
+                        Ok(items) => {
+                            let video_total = items.iter().filter(|q| q.has_video()).count();
+                            let pending_total = items.iter().filter(|q| !q.completed).count();
+                            let pending_video = items
+                                .iter()
+                                .filter(|q| !q.completed && q.has_video())
+                                .count();
+                            for q in &items {
+                                if !q.app_id.is_empty() {
+                                    self.icon_cache.ensure_requested(&q.app_id);
+                                }
+                            }
+                            self.quests_list = items;
+                            self.quests_error = None;
+                            self.add_log(&format!(
+                                "Discord quests: {} (pending: {}, video: {}/{})",
+                                self.quests_list.len(),
+                                pending_total,
+                                pending_video,
+                                video_total
+                            ));
+                        }
+                        Err(err) => {
+                            self.quests_error = Some(err);
+                        }
+                    }
+                }
+                quest_api::QuestsSyncEvent::Enrolled {
+                    quest_id,
+                    enrolled_at_unix,
+                    result,
+                } => {
+                    if self.quests_enrolling_id.as_deref() == Some(&quest_id) {
+                        self.quests_enrolling_id = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            let mut q_name = quest_id.clone();
+                            for q in &mut self.quests_list {
+                                if q.quest_id == quest_id {
+                                    q.enrolled = true;
+                                    q.enrolled_at_unix = Some(enrolled_at_unix);
+                                    q_name = q.quest_name.clone();
+                                    break;
+                                }
+                            }
+                            let t = get_i18n(self.language);
+                            self.add_log(&t.log_quest_enrolled.replace("{1}", &q_name));
+                        }
+                        Err(e) => {
+                            self.add_log(&format!("Quest enroll error: {}", e));
+                        }
+                    }
+                }
+                quest_api::QuestsSyncEvent::ProgressUpdated {
+                    quest_id,
+                    task_kind,
+                    current_seconds,
+                    completed,
+                } => {
+                    let mut should_auto_stop = false;
+                    for q in &mut self.quests_list {
+                        if q.quest_id == quest_id {
+                            if task_kind == quest_api::QuestTaskKind::WatchVideo {
+                                if let Some(ref mut vt) = q.video_task {
+                                    vt.current_seconds = current_seconds;
+                                }
+                            } else if let Some(ref mut pt) = q.play_task {
+                                pt.current_seconds = current_seconds;
+                            }
+                            q.completed = completed;
+                            if completed && self.is_running && !self.batch_video_running {
+                                let matches_active = self.active_quest_id.as_deref() == Some(&quest_id)
+                                    || (self.app_mode != AppMode::RandomBatch
+                                        && !q.app_id.is_empty()
+                                        && self.running_processes.iter().any(|rp| rp.game.app_id == q.app_id));
+                                if matches_active {
+                                    should_auto_stop = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if should_auto_stop {
+                        self.stop_farming();
+                        let t = get_i18n(self.language);
+                        self.add_log(t.log_quest_completed_stopped);
+                    }
+                }
+                quest_api::QuestsSyncEvent::BatchVideoFinished => {
+                    if self.batch_video_running {
+                        self.batch_video_running = false;
+                        self.is_running = false;
+                        self.batch_started_at = None;
+                        self.active_quest_id = None;
+                        let t = get_i18n(self.language);
+                        self.add_log(t.log_all_videos_done);
+                    }
+                }
+                quest_api::QuestsSyncEvent::DurationHint { needed_minutes } => {
+                    if self.is_running && self.interval_minutes < needed_minutes {
+                        self.interval_minutes = needed_minutes;
+                        let t = get_i18n(self.language);
+                        self.add_log(
+                            &t.log_timer_extended.replace("{1}", &needed_minutes.to_string()),
+                        );
+                    }
                 }
             }
         }
@@ -1615,7 +1965,26 @@ impl eframe::App for GameFarmerApp {
                     if !rp.game.app_id.is_empty() {
                         let pid = rp.child.id();
                         self.discord_ipc.set_activity(&rp.game.app_id, &rp.game.name, "In Game", Some(pid));
-                        self.add_log(&format!("Discord статус переключен: '{}' (PID {})", rp.game.name, pid));
+                        let t = get_i18n(self.language);
+                        self.add_log(
+                            &t.log_ipc_switched
+                                .replace("{1}", &rp.game.name)
+                                .replace("{2}", &pid.to_string()),
+                        );
+                    }
+                }
+            } else if self.app_mode != AppMode::RandomBatch && !self.running_processes.is_empty() {
+                if self.last_ipc_keepalive.elapsed() >= Duration::from_secs(15) {
+                    self.last_ipc_keepalive = Instant::now();
+                    if let Some(rp) = self.running_processes.first() {
+                        if !rp.game.app_id.is_empty() {
+                            self.discord_ipc.ensure_activity(
+                                &rp.game.app_id,
+                                &rp.game.name,
+                                "In Game",
+                                Some(rp.child.id()),
+                            );
+                        }
                     }
                 }
             }
@@ -1755,6 +2124,7 @@ fn main() -> eframe::Result<()> {
             }
             app.init_tray(cc.egui_ctx.clone(), main_hwnd);
             app.start_detectable_sync(cc.egui_ctx.clone());
+            app.start_quests_sync(cc.egui_ctx.clone());
             if autostart {
                 app.launch_random_batch();
             }

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use crate::{
-    anti_pause, game_matches_query, get_i18n, theme, updater::UpdateStatus,
-    AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, UiScale,
+    anti_pause, game_matches_query, get_i18n, quest_api::QuestTaskKind, theme, updater::UpdateStatus,
+    AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, QuestFilter, UiScale,
 };
 
 impl GameFarmerApp {
@@ -15,12 +15,26 @@ impl GameFarmerApp {
         ctx.set_pixels_per_point(self.ui_scale.factor());
         let t = get_i18n(self.language);
 
+        let (ctrl_f, esc_pressed) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if ctrl_f {
+            self.app_mode = AppMode::SingleGame;
+            self.focus_search_requested = true;
+        } else if esc_pressed && self.app_mode == AppMode::SingleGame && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.last_search_query.clear();
+        }
+
         self.render_titlebar(ctx, &t);
         self.render_footer(ctx, &t);
         if self.show_logs_drawer {
-            self.render_logs_drawer(ctx);
+            self.render_logs_drawer(ctx, &t);
         }
-        if self.is_running && !self.running_processes.is_empty() {
+        if self.is_running && (!self.running_processes.is_empty() || self.active_quest_id.is_some()) {
             let strip_panel = egui::Frame::none()
                 .fill(theme::BG_BASE)
                 .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 8.0, bottom: 4.0 });
@@ -40,12 +54,13 @@ impl GameFarmerApp {
 
             self.render_update_banner(ui, &t);
 
-            // Полоса навигации и фильтров как в ArtCraft: [ИГРЫ | АВТОФАРМ] [↻] ... [ИЗБРАННОЕ] [СОРТИРОВКА] [Поиск]
+            // Полоса навигации и фильтров: [КАТАЛОГ | АВТОФАРМ | КВЕСТЫ] [↻] ...
             self.render_mode_toolbar(ui, &t);
 
             match self.app_mode {
                 AppMode::SingleGame => self.render_single_game_tab(ui, &t),
                 AppMode::RandomBatch => self.render_random_batch_tab(ui, &t),
+                AppMode::Quests => self.render_quests_tab(ui, &t),
                 AppMode::Settings => self.render_settings_tab(ui, &t),
             }
         });
@@ -164,7 +179,7 @@ impl GameFarmerApp {
             });
     }
 
-    fn render_footer(&mut self, ctx: &egui::Context, _t: &I18n) {
+    fn render_footer(&mut self, ctx: &egui::Context, t: &I18n) {
         let footer_frame = egui::Frame::none()
             .fill(theme::BG_FOOTER)
             .inner_margin(egui::Margin::symmetric(14.0, 0.0));
@@ -184,7 +199,7 @@ impl GameFarmerApp {
 
                 ui.horizontal_centered(|ui| {
                     let last_log = self.logs.last().map(|s| s.as_str()).unwrap_or("");
-                    let footer_status = format!("{} игр  {}", self.all_games.len(), last_log);
+                    let footer_status = format!("{} {}  {}", self.all_games.len(), t.footer_games_suffix, last_log);
                     let max_left_w = (ui.available_width() - 185.0).max(100.0);
 
                     ui.allocate_ui_with_layout(
@@ -202,7 +217,7 @@ impl GameFarmerApp {
                                     .truncate()
                                     .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text("Показать / скрыть журнал событий");
+                                .on_hover_text(t.logs_tooltip);
                             if resp.clicked() {
                                 self.show_logs_drawer = !self.show_logs_drawer;
                             }
@@ -233,7 +248,7 @@ impl GameFarmerApp {
 
                         let logs_label = format!(
                             "{} ({})",
-                            if self.show_logs_drawer { "▼ ЛОГИ" } else { "▲ ЛОГИ" },
+                            if self.show_logs_drawer { t.logs_hide } else { t.logs_show },
                             self.logs.len()
                         );
                         let logs_btn = egui::Button::new(
@@ -252,7 +267,7 @@ impl GameFarmerApp {
             });
     }
 
-    fn render_logs_drawer(&mut self, ctx: &egui::Context) {
+    fn render_logs_drawer(&mut self, ctx: &egui::Context, t: &I18n) {
         let drawer_frame = egui::Frame::none()
             .fill(theme::BG_INPUT)
             .inner_margin(egui::Margin::symmetric(14.0, 8.0));
@@ -272,14 +287,14 @@ impl GameFarmerApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("ЖУРНАЛ СОБЫТИЙ")
+                        RichText::new(t.logs_title)
                             .size(10.0)
                             .strong()
                             .monospace()
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::outline_button("СКРЫТЬ", theme::TEXT_SECONDARY)).clicked() {
+                        if ui.add(theme::outline_button(t.btn_hide, theme::TEXT_SECONDARY)).clicked() {
                             self.show_logs_drawer = false;
                         }
                     });
@@ -313,7 +328,7 @@ impl GameFarmerApp {
                 banner.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let apply_btn = egui::Button::new(
-                            RichText::new("ОБНОВИТЬ")
+                            RichText::new(t.btn_update_now)
                                 .size(10.5)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -324,7 +339,7 @@ impl GameFarmerApp {
 
                         if ui.add_sized(Vec2::new(96.0, 26.0), apply_btn).clicked() {
                             self.updater.start_download_and_install(download_url, version.clone());
-                            self.add_log(&format!("Загрузка обновления {} с GitHub...", version));
+                            self.add_log(&t.log_update_downloading.replace("{1}", &version));
                         }
 
                         ui.add_space(6.0);
@@ -356,7 +371,7 @@ impl GameFarmerApp {
                 banner.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Доступно обновление {}.", version))
+                            RichText::new(t.update_available_banner.replace("{}", &version))
                                 .size(12.0)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -364,9 +379,13 @@ impl GameFarmerApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mb_down = downloaded as f64 / 1_048_576.0;
                             let mb_total = total as f64 / 1_048_576.0;
+                            let prog_text = t
+                                .downloading_progress
+                                .replace("{1}", &format!("{:.1}", mb_down))
+                                .replace("{2}", &format!("{:.1}", mb_total));
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(format!("Скачивание {:.1} MB из {:.1} MB", mb_down, mb_total))
+                                    RichText::new(prog_text)
                                         .size(10.5)
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -385,7 +404,7 @@ impl GameFarmerApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0));
                 banner.show(ui, |ui| {
                     ui.label(
-                        RichText::new("Запуск инсталлятора и перезапуск программы...")
+                        RichText::new(t.installing_update)
                             .size(12.0)
                             .strong()
                             .color(Color32::WHITE),
@@ -425,7 +444,27 @@ impl GameFarmerApp {
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        if self.running_processes.len() == 1 {
+                        if self.running_processes.is_empty() {
+                            let active_q_name = self
+                                .active_quest_id
+                                .as_deref()
+                                .and_then(|qid| self.quests_list.iter().find(|q| q.quest_id == qid))
+                                .map(|q| q.quest_name.as_str())
+                                .unwrap_or(if self.batch_video_running {
+                                    t.quest_btn_all_videos
+                                } else {
+                                    "Discord Quest"
+                                });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} {}", t.quest_status_prefix, active_q_name))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::ACTIVE_GREEN_TEXT),
+                                )
+                                .truncate(),
+                            );
+                        } else if self.running_processes.len() == 1 {
                             let proc = &self.running_processes[0];
                             ui.add(
                                 egui::Label::new(
@@ -439,11 +478,14 @@ impl GameFarmerApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "{}, осталось {:02}:{:02} из {} мин ({})",
+                                        "{}, {} {:02}:{:02} {} {} {} ({})",
                                         t.active_process_info.replace("{}", &proc.game.exe_name),
+                                        t.active_remaining_word,
                                         rem_m,
                                         rem_s,
+                                        t.active_of_word,
                                         self.interval_minutes,
+                                        t.min_unit,
                                         t.total_farmed
                                             .replacen("{}", &total_h.to_string(), 1)
                                             .replacen("{}", &total_m.to_string(), 1)
@@ -456,20 +498,26 @@ impl GameFarmerApp {
                         } else {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("Активно в Discord: {} игр", self.running_processes.len()))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme::ACTIVE_GREEN_TEXT),
+                                    RichText::new(
+                                        t.active_multi_discord
+                                            .replace("{}", &self.running_processes.len().to_string()),
+                                    )
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::ACTIVE_GREEN_TEXT),
                                 )
                                 .truncate(),
                             );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "До ротации: {:02}:{:02} из {} мин ({})",
+                                        "{} {:02}:{:02} {} {} {} ({})",
+                                        t.until_rotation,
                                         rem_m,
                                         rem_s,
+                                        t.active_of_word,
                                         self.interval_minutes,
+                                        t.min_unit,
                                         t.total_farmed
                                             .replacen("{}", &total_h.to_string(), 1)
                                             .replacen("{}", &total_m.to_string(), 1)
@@ -484,7 +532,7 @@ impl GameFarmerApp {
                         if let Some(ref q_status) = self.active_quest_status {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("Квест Discord: {}", q_status))
+                                    RichText::new(format!("{} {}", t.quest_status_prefix, q_status))
                                         .size(10.5)
                                         .strong()
                                         .color(Color32::from_rgb(130, 225, 255)),
@@ -519,34 +567,32 @@ impl GameFarmerApp {
         let avail_w = ui.available_width();
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 28.0;
-            ui.spacing_mut().button_padding = Vec2::new(8.0, 0.0);
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
 
-                // Левый переключатель режимов: [ КАТАЛОГ | АВТОФАРМ ]
-                let catalog_label = match self.language {
-                    Language::Ru => "КАТАЛОГ",
-                    Language::Uk => "КАТАЛОГ",
-                    Language::En => "CATALOG",
+                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] [КВЕСТЫ (N)]
+                let pending_quests = self.quests_list.iter().filter(|q| !q.completed).count();
+                let quests_label = if pending_quests > 0 {
+                    format!("{} ({})", t.tab_quests_upper, pending_quests)
+                } else {
+                    t.tab_quests_upper.to_string()
                 };
-                let farm_label = match self.language {
-                    Language::Ru => "АВТОФАРМ",
-                    Language::Uk => "АВТОФАРМ",
-                    Language::En => "AUTO FARM",
-                };
+                let tab_items: [(AppMode, &str, f32); 3] = [
+                    (AppMode::SingleGame, t.tab_catalog_upper, 66.0),
+                    (AppMode::RandomBatch, t.tab_autofarm_upper, 70.0),
+                    (AppMode::Quests, &quests_label, if pending_quests > 0 { 80.0 } else { 66.0 }),
+                ];
+                let tabs_total_w: f32 = tab_items.iter().map(|(_, _, w)| *w).sum::<f32>() + 10.0;
 
-                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] с отдельными рамками и зазором 6px
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                    for (mode, label) in [
-                        (AppMode::SingleGame, catalog_label),
-                        (AppMode::RandomBatch, farm_label),
-                    ] {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                    for (mode, label, btn_w) in tab_items {
                         let is_active = self.app_mode == mode;
                         let btn = egui::Button::new(
                             RichText::new(label)
-                                .size(10.0)
+                                .size(9.5)
                                 .strong()
                                 .color(if is_active { theme::WHITE_BTN_FG } else { theme::TEXT_PRIMARY }),
                         )
@@ -554,8 +600,11 @@ impl GameFarmerApp {
                         .stroke(Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG))
                         .rounding(Rounding::same(2.0));
 
-                        if ui.add_sized(Vec2::new(76.0, 28.0), btn).clicked() {
+                        if ui.add_sized(Vec2::new(btn_w, 28.0), btn).clicked() {
                             self.app_mode = mode;
+                            if mode == AppMode::Quests && self.quests_list.is_empty() && !self.quests_loading {
+                                self.start_quests_sync(ui.ctx().clone());
+                            }
                         }
                     }
                 });
@@ -563,12 +612,14 @@ impl GameFarmerApp {
                 // Кнопка обновления [↻]
                 let refresh_btn = theme::outline_button("↻", theme::TEXT_PRIMARY);
                 if ui
-                    .add_sized(Vec2::new(28.0, 28.0), refresh_btn)
-                    .on_hover_text("Обновить иконки и сбросить кэш")
+                    .add_sized(Vec2::new(26.0, 28.0), refresh_btn)
+                    .on_hover_text(t.refresh_tooltip)
                     .clicked()
                 {
                     self.icon_cache.clear_negative_cache();
                     self.detected_pc_processes = crate::get_running_process_names();
+                    self.start_detectable_sync(ui.ctx().clone());
+                    self.start_quests_sync(ui.ctx().clone());
                     self.last_search_query.clear();
                 }
 
@@ -581,8 +632,8 @@ impl GameFarmerApp {
                         theme::outline_button(&fav_text, theme::TEXT_PRIMARY)
                     };
                     if ui
-                        .add_sized(Vec2::new(48.0, 28.0), fav_btn)
-                        .on_hover_text("Показать только избранные игры")
+                        .add_sized(Vec2::new(42.0, 28.0), fav_btn)
+                        .on_hover_text(t.fav_filter_tooltip)
                         .clicked()
                     {
                         self.filter_only_favorites = !self.filter_only_favorites;
@@ -590,26 +641,33 @@ impl GameFarmerApp {
                     }
 
                     let dur_label = if self.interval_minutes >= 60 && self.interval_minutes % 60 == 0 {
-                        format!("{} Ч", self.interval_minutes / 60)
+                        format!("{} {}", self.interval_minutes / 60, t.hour_short)
                     } else {
-                        format!("{} М", self.interval_minutes)
+                        format!("{} {}", self.interval_minutes, t.min_short)
                     };
                     egui::ComboBox::from_id_salt("artcraft_duration_combo")
-                        .selected_text(RichText::new(dur_label).size(10.5).color(theme::TEXT_PRIMARY))
-                        .width(56.0)
+                        .selected_text(RichText::new(dur_label).size(10.0).color(theme::TEXT_PRIMARY))
+                        .width(50.0)
                         .height(230.0)
                         .show_ui(ui, |ui| {
-                            for (lbl, mins) in [("2 мин", 2), ("15 мин", 15), ("30 мин", 30), ("1 ч", 60), ("2 ч", 120)] {
+                            for (lbl, mins) in [
+                                (t.time_2m, 2),
+                                (t.time_15m, 15),
+                                (t.time_30m, 30),
+                                (t.time_1h, 60),
+                                (t.time_2h, 120),
+                            ] {
                                 ui.selectable_value(&mut self.interval_minutes, mins, lbl);
                             }
                             ui.separator();
-                            render_compact_slider(ui, &mut self.interval_minutes, 1..=120, " м", 72.0);
+                            let slider_suffix = format!(" {}", t.min_unit);
+                            render_compact_slider(ui, &mut self.interval_minutes, 1..=120, &slider_suffix, 72.0);
                         });
 
-                    let rnd_btn = theme::white_primary_button("СЛУЧАЙНАЯ");
+                    let rnd_btn = theme::white_primary_button(t.btn_random_upper);
                     if ui
-                        .add_sized(Vec2::new(84.0, 28.0), rnd_btn)
-                        .on_hover_text("Запустить случайную игру из каталога на выбранное время")
+                        .add_sized(Vec2::new(76.0, 28.0), rnd_btn)
+                        .on_hover_text(t.random_game_tooltip)
                         .clicked()
                         && !self.all_games.is_empty()
                     {
@@ -619,32 +677,32 @@ impl GameFarmerApp {
                         self.launch_single_game(g.name, g.exe, g.id);
                     }
 
-                    // Правая часть: СОРТИРОВКА + ComboBox + Поиск + Вид
-                    let left_used = 158.0 + 34.0 + 54.0 + 66.0 + 90.0;
-                    let combo_w = 120.0;
+                    // Правая часть: Сортировка + Поиск + Вид
+                    let left_used = tabs_total_w + 5.0 + 26.0 + 5.0 + 42.0 + 5.0 + 58.0 + 5.0 + 76.0;
+                    let combo_w = 104.0;
                     let view_w = 56.0;
-                    let right_fixed = combo_w + view_w + 48.0;
-                    let search_w = (avail_w - left_used - right_fixed - 12.0).clamp(110.0, 220.0);
+                    let right_fixed = combo_w + view_w + 40.0;
+                    let search_w = (avail_w - left_used - right_fixed - 8.0).clamp(96.0, 220.0);
                     let spacer = (avail_w - left_used - (right_fixed + search_w)).max(0.0);
                     if spacer > 4.0 {
                         ui.add_space(spacer);
                     }
 
                     let sort_label = match self.sort_mode {
-                        GameSortMode::NameAsc => "Имя (А–Я)",
-                        GameSortMode::NameDesc => "Имя (Я–А)",
-                        GameSortMode::FavoritesFirst => "Избранные сверху",
-                        GameSortMode::DetectableExeFirst => "С .EXE сверху",
+                        GameSortMode::NameAsc => t.sort_name_asc,
+                        GameSortMode::NameDesc => t.sort_name_desc,
+                        GameSortMode::FavoritesFirst => t.sort_fav_first,
+                        GameSortMode::DetectableExeFirst => t.sort_exe_first,
                     };
                     egui::ComboBox::from_id_salt("artcraft_sort_combo")
-                        .selected_text(RichText::new(sort_label).size(10.5).color(theme::TEXT_PRIMARY))
+                        .selected_text(RichText::new(sort_label).size(10.0).color(theme::TEXT_PRIMARY))
                         .width(combo_w)
                         .height(220.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameAsc, "Имя (А–Я)");
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameDesc, "Имя (Я–А)");
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::FavoritesFirst, "Избранные сверху");
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::DetectableExeFirst, "С .EXE сверху");
+                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameAsc, t.sort_name_asc);
+                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameDesc, t.sort_name_desc);
+                            ui.selectable_value(&mut self.sort_mode, GameSortMode::FavoritesFirst, t.sort_fav_first);
+                            ui.selectable_value(&mut self.sort_mode, GameSortMode::DetectableExeFirst, t.sort_exe_first);
                         });
 
                     let (search_rect, _) = ui.allocate_exact_size(Vec2::new(search_w, 28.0), egui::Sense::hover());
@@ -668,12 +726,15 @@ impl GameFarmerApp {
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
                     text_ui.set_clip_rect(text_rect);
-                    text_ui.add(
+                    let search_resp = text_ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text(t.search_placeholder)
                             .frame(false)
                             .desired_width(text_rect.width()),
                     );
+                    if std::mem::take(&mut self.focus_search_requested) {
+                        search_resp.request_focus();
+                    }
 
                     if has_query {
                         let clear_rect = egui::Rect::from_center_size(
@@ -841,6 +902,7 @@ impl GameFarmerApp {
 
                                     render_game_grid_card(
                                         ui,
+                                        t,
                                         cell_w,
                                         card_h,
                                         &game.name,
@@ -896,6 +958,7 @@ impl GameFarmerApp {
 
                             render_game_list_row(
                                 ui,
+                                t,
                                 full_w,
                                 row_h,
                                 item_pos,
@@ -918,10 +981,10 @@ impl GameFarmerApp {
         if let Some(game_name) = fav_to_toggle {
             if self.favorite_games.contains(&game_name) {
                 self.favorite_games.remove(&game_name);
-                self.add_log(&format!("Удалено из избранного: '{}'", game_name));
+                self.add_log(&t.log_fav_removed.replace("{1}", &game_name));
             } else {
                 self.favorite_games.insert(game_name.clone());
-                self.add_log(&format!("Добавлено в избранное: '{}'", game_name));
+                self.add_log(&t.log_fav_added.replace("{1}", &game_name));
             }
             self.last_search_query.clear();
         }
@@ -960,12 +1023,7 @@ impl GameFarmerApp {
                     draw_h_divider(ui);
 
                     // 1. Пул игр
-                    let sec1 = match self.language {
-                        Language::Ru => "ПУЛ ИГР ДЛЯ РОТАЦИИ",
-                        Language::Uk => "ПУЛ ІГОР ДЛЯ РОТАЦІЇ",
-                        Language::En => "ROTATION GAME POOL",
-                    };
-                    ui.label(RichText::new(sec1).size(10.0).strong().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t.fav_pool_upper).size(10.0).strong().color(theme::TEXT_MUTED));
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         let pool_w = ((ui.available_width() - 8.0) / 2.0).clamp(140.0, 210.0);
@@ -999,14 +1057,9 @@ impl GameFarmerApp {
                     draw_h_divider(ui);
 
                     // 2. Интервал ротации
-                    let sec2 = match self.language {
-                        Language::Ru => "ИНТЕРВАЛ РОТАЦИИ",
-                        Language::Uk => "ІНТЕРВАЛ РОТАЦІЇ",
-                        Language::En => "ROTATION INTERVAL",
-                    };
-                    ui.label(RichText::new(sec2).size(10.0).strong().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t.rotation_interval_upper).size(10.0).strong().color(theme::TEXT_MUTED));
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for (lbl, val) in [("5M", 5), ("10M", 10), ("15M", 15), ("20M", 20)] {
                             let is_sel = self.interval_minutes == val;
@@ -1019,7 +1072,7 @@ impl GameFarmerApp {
                                 self.interval_minutes = val;
                             }
                         }
-                        render_compact_slider(ui, &mut self.interval_minutes, 1..=20, " мин", 64.0);
+                        render_compact_slider(ui, &mut self.interval_minutes, 1..=20, &format!(" {}", t.min_unit), 64.0);
                     });
 
                     if self.interval_minutes < 6 {
@@ -1041,14 +1094,9 @@ impl GameFarmerApp {
                     draw_h_divider(ui);
 
                     // 3. Количество игр
-                    let sec3 = match self.language {
-                        Language::Ru => "КОЛИЧЕСТВО ОДНОВРЕМЕННЫХ ИГР",
-                        Language::Uk => "КІЛЬКІСТЬ ОДНОЧАСНИХ ІГОР",
-                        Language::En => "SIMULTANEOUS GAMES",
-                    };
-                    ui.label(RichText::new(sec3).size(10.0).strong().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t.batch_size_upper).size(10.0).strong().color(theme::TEXT_MUTED));
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for (lbl, val) in [("4", 4), ("6", 6), ("8", 8), ("12", 12), ("16", 16)] {
                             let is_sel = self.batch_size == val;
@@ -1094,7 +1142,7 @@ impl GameFarmerApp {
                                 .clicked()
                             {
                                 self.farmed_history_names.clear();
-                                self.add_log("История прокачанных игр сброшена.");
+                                self.add_log(t.log_history_reset);
                             }
                         }
 
@@ -1164,6 +1212,409 @@ impl GameFarmerApp {
             });
     }
 
+    fn render_quests_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        let mut quest_to_enroll: Option<String> = None;
+        let mut quest_to_launch: Option<(crate::quest_api::DiscordQuestItem, bool)> = None;
+        let mut launch_all_videos = false;
+        let mut should_stop = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("quests_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let panel_frame = egui::Frame::none()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(Rounding::same(2.0))
+                    .inner_margin(egui::Margin::symmetric(18.0, 16.0));
+
+                panel_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.quests_title)
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.discord_token.is_some() {
+                                theme::draw_badge(
+                                    ui,
+                                    t.quests_token_ok,
+                                    theme::BG_INPUT,
+                                    theme::ACTIVE_GREEN_BORDER,
+                                    theme::ACTIVE_GREEN_TEXT,
+                                );
+                            } else {
+                                theme::draw_badge(
+                                    ui,
+                                    t.quests_token_missing,
+                                    theme::BADGE_AMBER_BG,
+                                    theme::BADGE_AMBER_BORDER,
+                                    theme::BADGE_AMBER_TEXT,
+                                );
+                            }
+                        });
+                    });
+
+                    draw_h_divider(ui);
+
+                    if self.quests_loading {
+                        ui.label(RichText::new(t.quests_loading).size(12.0).color(theme::TEXT_SECONDARY));
+                    } else if self.discord_token.is_none() {
+                        ui.label(RichText::new(t.quests_token_hint).size(12.0).color(theme::BADGE_AMBER_TEXT));
+                    } else if let Some(ref err) = self.quests_error {
+                        ui.label(
+                            RichText::new(format!("{} {}", t.error_prefix, err))
+                                .size(12.0)
+                                .color(theme::STOP_RED_BORDER),
+                        );
+                    } else if self.quests_list.is_empty() {
+                        ui.label(RichText::new(t.quests_empty).size(12.0).color(theme::TEXT_SECONDARY));
+                    } else {
+                        let has_pending_videos = self
+                            .quests_list
+                            .iter()
+                            .any(|q| !q.completed && q.has_video());
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (filter, label) in [
+                                (QuestFilter::All, t.quest_filter_all),
+                                (QuestFilter::Available, t.quest_filter_available),
+                                (QuestFilter::Video, t.quest_filter_video),
+                                (QuestFilter::Play, t.quest_filter_play),
+                            ] {
+                                let selected = self.quests_filter == filter;
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(9.5)
+                                        .strong()
+                                        .color(if selected {
+                                            theme::WHITE_BTN_FG
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if selected {
+                                    theme::WHITE_BTN_BG
+                                } else {
+                                    theme::BG_INPUT
+                                })
+                                .stroke(Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG))
+                                .rounding(Rounding::same(2.0));
+                                if ui.add_sized(Vec2::new(76.0, 26.0), btn).clicked() {
+                                    self.quests_filter = filter;
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut self.quests_hide_completed, t.quest_hide_completed);
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.batch_video_running {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(136.0, 26.0),
+                                            theme::gray_stop_button(t.btn_stop_card),
+                                        )
+                                        .clicked()
+                                    {
+                                        should_stop = true;
+                                    }
+                                } else if has_pending_videos
+                                    && ui
+                                        .add(theme::white_primary_button(t.quest_btn_all_videos))
+                                        .clicked()
+                                {
+                                    launch_all_videos = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+
+                        let mut shown_count = 0usize;
+                        for quest in &self.quests_list {
+                            if self.quests_hide_completed && quest.completed {
+                                continue;
+                            }
+                            let matches_filter = match self.quests_filter {
+                                QuestFilter::All => true,
+                                QuestFilter::Available => !quest.completed,
+                                QuestFilter::Video => quest.has_video(),
+                                QuestFilter::Play => quest.has_play(),
+                            };
+                            if !matches_filter {
+                                continue;
+                            }
+                            shown_count += 1;
+
+                            let is_active = self.is_running
+                                && self.active_quest_id.as_deref() == Some(quest.quest_id.as_str());
+                            let is_enrolling = self.quests_enrolling_id.as_deref()
+                                == Some(quest.quest_id.as_str());
+
+                            if !quest.app_id.is_empty() {
+                                self.icon_cache.ensure_requested(&quest.app_id);
+                            }
+                            let icon_tex = if quest.app_id.is_empty() {
+                                None
+                            } else {
+                                self.icon_cache.get_texture(&quest.app_id)
+                            };
+
+                            let card_frame = egui::Frame::none()
+                                .fill(theme::BG_INPUT)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_active {
+                                        theme::ACTIVE_GREEN_BORDER
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ))
+                                .rounding(Rounding::same(2.0))
+                                .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+
+                            card_frame.show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if let Some(tex) = icon_tex {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(Vec2::splat(40.0))
+                                                .rounding(Rounding::same(6.0)),
+                                        );
+                                    } else {
+                                        theme::draw_monogram_icon(ui, 40.0, &quest.game_title);
+                                    }
+
+                                    ui.add_space(6.0);
+                                    let action_w = if quest.has_video()
+                                        && quest.has_play()
+                                        && quest.enrolled
+                                        && !quest.completed
+                                        && !is_active
+                                    {
+                                        178.0
+                                    } else {
+                                        136.0
+                                    };
+                                    let info_w = (ui.available_width() - action_w - 14.0).max(140.0);
+
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(info_w, 48.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&quest.quest_name)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if quest.has_video() {
+                                                    theme::draw_badge(
+                                                        ui,
+                                                        t.quest_type_video,
+                                                        theme::BG_SURFACE,
+                                                        theme::ACCENT_BLUE,
+                                                        theme::ACCENT_BLUE,
+                                                    );
+                                                }
+                                                if let Some(ref pt) = quest.play_task {
+                                                    let kind_label = if pt.kind == QuestTaskKind::StreamDesktop {
+                                                        t.quest_type_stream
+                                                    } else {
+                                                        t.quest_type_play
+                                                    };
+                                                    theme::draw_badge(
+                                                        ui,
+                                                        kind_label,
+                                                        theme::BG_SURFACE,
+                                                        theme::BORDER_STRONG,
+                                                        theme::TEXT_SECONDARY,
+                                                    );
+                                                } else if !quest.has_video() {
+                                                    if let Some(ref other_lbl) = quest.other_task_label {
+                                                        theme::draw_badge(
+                                                            ui,
+                                                            other_lbl,
+                                                            theme::BADGE_AMBER_BG,
+                                                            theme::BADGE_AMBER_BORDER,
+                                                            theme::BADGE_AMBER_TEXT,
+                                                        );
+                                                    }
+                                                }
+                                                if !quest.reward_name.is_empty() {
+                                                    theme::draw_badge(
+                                                        ui,
+                                                        &quest.reward_name,
+                                                        theme::BANNER_BLUE_BG,
+                                                        theme::BANNER_BLUE_BORDER,
+                                                        Color32::from_rgb(130, 225, 255),
+                                                    );
+                                                }
+                                            });
+
+                                            let (cur_secs, tgt_secs, is_video_prog) =
+                                                quest.primary_progress();
+                                            let target = tgt_secs.max(1);
+                                            let pct = ((cur_secs * 100) / target).min(100);
+                                            let sub_line = if is_video_prog {
+                                                format!(
+                                                    "{} · {}/{} s ({}%)",
+                                                    quest.game_title,
+                                                    cur_secs.min(target),
+                                                    target,
+                                                    pct
+                                                )
+                                            } else {
+                                                let cur_min = cur_secs / 60;
+                                                let tgt_min = (target + 59) / 60;
+                                                format!(
+                                                    "{} · {}/{} {} ({}%)",
+                                                    quest.game_title,
+                                                    cur_min.min(tgt_min),
+                                                    tgt_min,
+                                                    t.min_unit,
+                                                    pct
+                                                )
+                                            };
+                                            ui.label(
+                                                RichText::new(sub_line)
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            draw_slim_progress_bar(
+                                                ui,
+                                                (info_w - 8.0).max(80.0),
+                                                (cur_secs as f32 / target as f32).clamp(0.0, 1.0),
+                                                theme::BORDER_SUBTLE,
+                                                if quest.completed {
+                                                    theme::ACTIVE_GREEN_TEXT
+                                                } else {
+                                                    theme::ACCENT_BLUE
+                                                },
+                                            );
+                                        },
+                                    );
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if quest.completed {
+                                            theme::draw_badge(
+                                                ui,
+                                                t.quest_badge_done,
+                                                theme::BG_SURFACE,
+                                                theme::ACTIVE_GREEN_BORDER,
+                                                theme::ACTIVE_GREEN_TEXT,
+                                            );
+                                        } else if !quest.has_video() && !quest.has_play() {
+                                            theme::draw_badge(
+                                                ui,
+                                                t.quest_other_only,
+                                                theme::BADGE_AMBER_BG,
+                                                theme::BADGE_AMBER_BORDER,
+                                                theme::BADGE_AMBER_TEXT,
+                                            );
+                                        } else if !quest.enrolled {
+                                            let lbl = if is_enrolling {
+                                                t.quest_badge_enrolling
+                                            } else {
+                                                t.quest_btn_enroll
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    !is_enrolling,
+                                                    theme::outline_button(lbl, theme::TEXT_PRIMARY),
+                                                )
+                                                .clicked()
+                                            {
+                                                quest_to_enroll = Some(quest.quest_id.clone());
+                                            }
+                                        } else if is_active {
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(action_w, 28.0),
+                                                    theme::gray_stop_button(t.btn_stop_card),
+                                                )
+                                                .clicked()
+                                            {
+                                                should_stop = true;
+                                            }
+                                        } else if quest.has_video() && quest.has_play() {
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(86.0, 28.0),
+                                                    theme::white_primary_button(t.quest_btn_play),
+                                                )
+                                                .clicked()
+                                            {
+                                                quest_to_launch = Some((quest.clone(), false));
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(86.0, 28.0),
+                                                    theme::white_primary_button(t.quest_btn_video),
+                                                )
+                                                .clicked()
+                                            {
+                                                quest_to_launch = Some((quest.clone(), true));
+                                            }
+                                        } else if quest.has_video() {
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(action_w, 28.0),
+                                                    theme::white_primary_button(t.quest_btn_video),
+                                                )
+                                                .clicked()
+                                            {
+                                                quest_to_launch = Some((quest.clone(), true));
+                                            }
+                                        } else if ui
+                                            .add_sized(
+                                                Vec2::new(action_w, 28.0),
+                                                theme::white_primary_button(t.quest_btn_play),
+                                            )
+                                            .clicked()
+                                        {
+                                            quest_to_launch = Some((quest.clone(), false));
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+
+                        if shown_count == 0 {
+                            ui.label(
+                                RichText::new(t.quests_empty)
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                    }
+                });
+            });
+
+        if should_stop {
+            self.stop_farming();
+        }
+        if let Some(qid) = quest_to_enroll {
+            self.accept_discord_quest(qid, ui.ctx().clone());
+        }
+        if launch_all_videos {
+            self.launch_all_video_quests(ui.ctx().clone());
+        }
+        if let Some((q, run_video)) = quest_to_launch {
+            self.launch_discord_quest(q, run_video, ui.ctx().clone());
+        }
+    }
+
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1183,7 +1634,7 @@ impl GameFarmerApp {
                                 .color(Color32::WHITE),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(theme::outline_button("← НАЗАД", theme::TEXT_PRIMARY)).clicked() {
+                            if ui.add(theme::outline_button(t.btn_back_upper, theme::TEXT_PRIMARY)).clicked() {
                                 self.app_mode = self.prev_mode;
                             }
                         });
@@ -1208,6 +1659,9 @@ impl GameFarmerApp {
                             };
                             if ui.add_sized(Vec2::new(132.0, 28.0), btn).clicked() {
                                 self.language = lang;
+                                if let Some(ref tray) = self.tray_manager {
+                                    tray.set_language(lang);
+                                }
                             }
                         }
                     });
@@ -1254,53 +1708,59 @@ impl GameFarmerApp {
                     draw_h_divider(ui);
 
                     // 4. Анти-пауза видео Discord
-                    ui.label(RichText::new("АНТИ-ПАУЗА ВИДЕО DISCORD").size(10.0).strong().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t.antipause_title).size(10.0).strong().color(theme::TEXT_MUTED));
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if self.anti_pause_active {
-                            let off_btn = theme::gray_stop_button("ОТКЛЮЧИТЬ АНТИ-ПАУЗУ");
+                            let off_btn = theme::gray_stop_button(t.antipause_disable);
                             if ui.add_sized(Vec2::new(220.0, 28.0), off_btn).clicked() {
                                 match anti_pause::uninstall_anti_pause() {
                                     Ok(_) => {
                                         self.anti_pause_active = false;
-                                        self.add_log("Анти-пауза видео отключена. Перезапустите Discord.");
+                                        self.add_log(t.log_antipause_off);
                                     }
                                     Err(e) => self.add_log(&format!("Ошибка отключения анти-паузы: {}", e)),
                                 }
                             }
                         } else if ui
-                            .add_sized(Vec2::new(220.0, 28.0), theme::white_primary_button("ВКЛЮЧИТЬ АНТИ-ПАУЗУ"))
+                            .add_sized(Vec2::new(220.0, 28.0), theme::white_primary_button(t.antipause_enable))
                             .clicked()
                         {
                             match anti_pause::install_anti_pause() {
                                 Ok(_) => {
                                     self.anti_pause_active = true;
-                                    self.add_log("Анти-пауза видео включена. Перезапустите Discord.");
+                                    self.add_log(t.log_antipause_on);
                                 }
                                 Err(e) => self.add_log(&format!("Ошибка включения анти-паузы: {}", e)),
                             }
                         }
 
                         if ui
-                            .add_sized(Vec2::new(175.0, 28.0), theme::outline_button("ПЕРЕЗАПУСТИТЬ DISCORD", theme::TEXT_PRIMARY))
-                            .on_hover_text("Перезапустить процессы Discord для применения настроек")
+                            .add_sized(Vec2::new(175.0, 28.0), theme::outline_button(t.antipause_restart_discord, theme::TEXT_PRIMARY))
+                            .on_hover_text(t.antipause_restart_tooltip)
                             .clicked()
                         {
                             match anti_pause::restart_discord() {
-                                Ok(_) => self.add_log("Discord перезапущен."),
-                                Err(e) => self.add_log(&format!("Ошибка перезапуска Discord: {}", e)),
+                                Ok(_) => self.add_log(t.log_discord_restarted),
+                                Err(e) => self.add_log(&format!("{} {}", t.error_prefix, e)),
                             }
                         }
 
-                        if self.anti_pause_active {
-                            theme::draw_badge(ui, "АКТИВНО", theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
-                        } else {
-                            theme::draw_badge(ui, "ОТКЛЮЧЕНО", theme::BG_INPUT, theme::BORDER_STRONG, theme::TEXT_MUTED);
-                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(110.0, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if self.anti_pause_active {
+                                    theme::draw_badge(ui, t.badge_active_upper, theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
+                                } else {
+                                    theme::draw_badge(ui, t.badge_disabled_upper, theme::BG_INPUT, theme::BORDER_STRONG, theme::TEXT_MUTED);
+                                }
+                            },
+                        );
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Видео в квестах не ставится на паузу при сворачивании Discord. Для применения перезапустите Discord.")
+                        RichText::new(t.antipause_desc)
                             .size(10.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -1316,21 +1776,21 @@ impl GameFarmerApp {
                             .clicked()
                         {
                             self.updater.check_github_update();
-                            self.add_log("Запрос проверки обновлений на GitHub...");
+                            self.add_log(t.log_update_checking);
                         }
 
                         match &self.updater.status {
                             UpdateStatus::Checking => {
-                                ui.label(RichText::new("Проверка GitHub...").size(11.0).color(theme::BADGE_AMBER_TEXT));
+                                ui.label(RichText::new(t.checking_github).size(11.0).color(theme::BADGE_AMBER_TEXT));
                             }
                             UpdateStatus::UpToDate => {
                                 ui.label(RichText::new(t.status_up_to_date).size(11.0).strong().color(theme::ACTIVE_GREEN_TEXT));
                             }
                             UpdateStatus::Available { version, .. } => {
-                                ui.label(RichText::new(format!("Доступна {}", version)).size(11.0).strong().color(Color32::from_rgb(90, 195, 255)));
+                                ui.label(RichText::new(t.available_short.replace("{}", version)).size(11.0).strong().color(Color32::from_rgb(90, 195, 255)));
                             }
                             UpdateStatus::Error(err) => {
-                                ui.label(RichText::new(format!("Ошибка: {}", err)).size(11.0).color(theme::STOP_RED_BORDER));
+                                ui.label(RichText::new(format!("{} {}", t.error_prefix, err)).size(11.0).color(theme::STOP_RED_BORDER));
                             }
                             _ => {}
                         }
@@ -1343,6 +1803,7 @@ impl GameFarmerApp {
 #[allow(clippy::too_many_arguments)]
 fn render_game_grid_card(
     ui: &mut egui::Ui,
+    t: &I18n,
     cell_w: f32,
     card_h: f32,
     name: &str,
@@ -1408,7 +1869,7 @@ fn render_game_grid_card(
             .unwrap_or(exe)
             .to_uppercase();
         let top_left = if exe_short.is_empty() {
-            "ТОЛЬКО IPC".to_string()
+            t.only_ipc_upper.to_string()
         } else {
             exe_short
         };
@@ -1487,7 +1948,7 @@ fn render_game_grid_card(
                     );
 
                     if is_active {
-                        theme::draw_badge(ui, "АКТИВНО", theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
+                        theme::draw_badge(ui, t.badge_active_upper, theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
                     } else {
                         let sub = if exe.is_empty() { "Discord IPC" } else { exe };
                         ui.add(
@@ -1523,15 +1984,15 @@ fn render_game_grid_card(
     let main_btn_w = (actions_rect.width() - star_btn_w - btn_gap - 1.0).max(80.0);
 
     if is_active {
-        let stop_btn = theme::gray_stop_button("■ ОСТАНОВИТЬ");
+        let stop_btn = theme::gray_stop_button(t.btn_stop_card);
         if actions_ui.add_sized(Vec2::new(main_btn_w, 26.0), stop_btn).clicked() {
             *should_stop = true;
         }
     } else {
         let launch_label = if interval_minutes >= 60 && interval_minutes % 60 == 0 {
-            format!("ЗАПУСТИТЬ ({} Ч)", interval_minutes / 60)
+            t.btn_launch_card_h.replace("{}", &(interval_minutes / 60).to_string())
         } else {
-            format!("ЗАПУСТИТЬ ({} М)", interval_minutes)
+            t.btn_launch_card_m.replace("{}", &interval_minutes.to_string())
         };
         let launch_btn = if is_fav {
             theme::white_primary_button(&launch_label)
@@ -1555,6 +2016,7 @@ fn render_game_grid_card(
 #[allow(clippy::too_many_arguments)]
 fn render_game_list_row(
     ui: &mut egui::Ui,
+    t: &I18n,
     full_w: f32,
     row_h: f32,
     row_idx: usize,
@@ -1583,15 +2045,15 @@ fn render_game_list_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let btn_w = 132.0;
             if is_active {
-                let stop_btn = theme::gray_stop_button("■ ОСТАНОВИТЬ");
+                let stop_btn = theme::gray_stop_button(t.btn_stop_card);
                 if ui.add_sized(Vec2::new(btn_w, 26.0), stop_btn).clicked() {
                     *should_stop = true;
                 }
             } else {
                 let label = if interval_minutes >= 60 && interval_minutes % 60 == 0 {
-                    format!("ЗАПУСТИТЬ ({}Ч)", interval_minutes / 60)
+                    t.btn_launch_row_h.replace("{}", &(interval_minutes / 60).to_string())
                 } else {
-                    format!("ЗАПУСТИТЬ ({}М)", interval_minutes)
+                    t.btn_launch_row_m.replace("{}", &interval_minutes.to_string())
                 };
                 let btn = if is_fav {
                     theme::white_primary_button(&label)
@@ -1825,17 +2287,23 @@ fn render_compact_slider<Num: egui::emath::Numeric>(
     suffix: &str,
     slider_width: f32,
 ) {
-    ui.scope(|ui| {
-        ui.spacing_mut().slider_width = slider_width;
-        let visuals = ui.visuals_mut();
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 62, 74);
-        visuals.selection.bg_fill = Color32::from_rgb(205, 210, 220);
-        let mut slider = egui::Slider::new(value, range).trailing_fill(true);
-        if !suffix.is_empty() {
-            slider = slider.suffix(suffix);
-        }
-        ui.add(slider);
-    });
+    ui.allocate_ui_with_layout(
+        Vec2::new(slider_width + 78.0, 26.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 62, 74);
+            visuals.selection.bg_fill = Color32::from_rgb(205, 210, 220);
+            let mut slider = egui::Slider::new(value, range).trailing_fill(true);
+            if !suffix.is_empty() {
+                slider = slider.suffix(suffix);
+            }
+            ui.add(slider);
+        },
+    );
 }
 
 /// Компактная карточка активной игры фиксированного размера для сетки автофарма.

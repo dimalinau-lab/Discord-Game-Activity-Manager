@@ -12,6 +12,12 @@ enum IpcCommand {
         state: String,
         pid: Option<u32>,
     },
+    EnsureConnected {
+        app_id: String,
+        details: String,
+        state: String,
+        pid: Option<u32>,
+    },
     Clear,
     ClearAndAck(SyncSender<()>),
 }
@@ -52,6 +58,12 @@ impl DiscordIpc {
                         state,
                         pid,
                     } => worker.set_activity(&app_id, &details, &state, pid),
+                    IpcCommand::EnsureConnected {
+                        app_id,
+                        details,
+                        state,
+                        pid,
+                    } => worker.ensure_connected(&app_id, &details, &state, pid),
                     IpcCommand::Clear => worker.clear_activity(),
                     IpcCommand::ClearAndAck(ack) => {
                         worker.clear_activity();
@@ -68,6 +80,18 @@ impl DiscordIpc {
             return;
         }
         let _ = self.tx.send(IpcCommand::SetActivity {
+            app_id: app_id.to_string(),
+            details: details.to_string(),
+            state: state.to_string(),
+            pid,
+        });
+    }
+
+    pub fn ensure_activity(&mut self, app_id: &str, details: &str, state: &str, pid: Option<u32>) {
+        if app_id.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(IpcCommand::EnsureConnected {
             app_id: app_id.to_string(),
             details: details.to_string(),
             state: state.to_string(),
@@ -174,10 +198,23 @@ impl IpcWorker {
                     let len =
                         u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
                     let mut buf = vec![0u8; len];
-                    let _ = pipe.read_exact(&mut buf);
+                    if pipe.read_exact(&mut buf).is_err() {
+                        self.disconnect();
+                    }
+                } else {
+                    self.disconnect();
                 }
+            } else {
+                self.disconnect();
             }
         }
+    }
+
+    fn ensure_connected(&mut self, app_id: &str, details: &str, state: &str, pid: Option<u32>) {
+        if self.pipe.is_some() && self.current_app_id.as_deref() == Some(app_id) {
+            return;
+        }
+        self.set_activity(app_id, details, state, pid);
     }
 
     fn clear_activity(&mut self) {

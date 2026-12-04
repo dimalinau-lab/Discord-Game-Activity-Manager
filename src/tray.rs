@@ -35,6 +35,8 @@ pub struct TrayManager {
     action_rx: mpsc::Receiver<TrayAction>,
     pending_tooltip: Arc<Mutex<Option<String>>>,
     last_tooltip: Mutex<String>,
+    pending_language: Arc<Mutex<Option<crate::Language>>>,
+    last_language: Mutex<crate::Language>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
     tray_hwnd: isize,
@@ -48,10 +50,12 @@ impl TrayManager {
         height: u32,
         ctx: egui::Context,
         main_hwnd: isize,
+        initial_lang: crate::Language,
         on_hidden_quit: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
         let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
         let pending_tooltip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let pending_language: Arc<Mutex<Option<crate::Language>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let hidden_quit = Arc::new(AtomicBool::new(false));
 
@@ -59,6 +63,7 @@ impl TrayManager {
 
         let rgba = icon_rgba.to_vec();
         let pending_tip_clone = Arc::clone(&pending_tooltip);
+        let pending_lang_clone = Arc::clone(&pending_language);
         let shutdown_clone = Arc::clone(&shutdown);
         let hidden_quit_clone = Arc::clone(&hidden_quit);
 
@@ -73,12 +78,13 @@ impl TrayManager {
                     }
                 };
 
+                let t = crate::get_i18n(initial_lang);
                 let tray_menu = Menu::new();
-                let show_item = MenuItem::new("Открыть", true, None);
-                let hide_item = MenuItem::new("Скрыть в трей", true, None);
-                let next_item = MenuItem::new("Следующая игра", true, None);
-                let stop_item = MenuItem::new("Остановить игры", true, None);
-                let quit_item = MenuItem::new("Выход", true, None);
+                let show_item = MenuItem::new(t.tray_show, true, None);
+                let hide_item = MenuItem::new(t.tray_hide, true, None);
+                let next_item = MenuItem::new(t.tray_next, true, None);
+                let stop_item = MenuItem::new(t.tray_stop, true, None);
+                let quit_item = MenuItem::new(t.tray_quit, true, None);
 
                 let show_id: MenuId = show_item.id().clone();
                 let hide_id: MenuId = hide_item.id().clone();
@@ -188,6 +194,16 @@ impl TrayManager {
                                 let _ = tray_icon.set_tooltip(Some(tip));
                             }
                         }
+                        if let Ok(mut pending_l) = pending_lang_clone.lock() {
+                            if let Some(lang) = pending_l.take() {
+                                let tl = crate::get_i18n(lang);
+                                show_item.set_text(tl.tray_show);
+                                hide_item.set_text(tl.tray_hide);
+                                next_item.set_text(tl.tray_next);
+                                stop_item.set_text(tl.tray_stop);
+                                quit_item.set_text(tl.tray_quit);
+                            }
+                        }
                     }
                 }
 
@@ -226,11 +242,32 @@ impl TrayManager {
             action_rx,
             pending_tooltip,
             last_tooltip: Mutex::new("Discord Game Activity Manager".to_string()),
+            pending_language,
+            last_language: Mutex::new(initial_lang),
             shutdown,
             #[cfg(windows)]
             tray_hwnd,
             thread: Some(handle),
         })
+    }
+
+    pub fn set_language(&self, lang: crate::Language) {
+        if let Ok(mut last) = self.last_language.lock() {
+            if *last == lang {
+                return;
+            }
+            *last = lang;
+        }
+        if let Ok(mut pending) = self.pending_language.lock() {
+            *pending = Some(lang);
+        }
+        #[cfg(windows)]
+        if self.tray_hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+            unsafe {
+                PostMessageW(self.tray_hwnd, WM_NULL, 0, 0);
+            }
+        }
     }
 
     pub fn set_tooltip(&self, tooltip: &str) {
