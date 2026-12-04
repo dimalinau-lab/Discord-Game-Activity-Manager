@@ -536,21 +536,14 @@ impl GameFarmerApp {
                     Language::En => "AUTO FARM",
                 };
 
+                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] с отдельными рамками и зазором 6px
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    for (idx, (mode, label)) in [
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    for (mode, label) in [
                         (AppMode::SingleGame, catalog_label),
                         (AppMode::RandomBatch, farm_label),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
+                    ] {
                         let is_active = self.app_mode == mode;
-                        let rounding = if idx == 0 {
-                            Rounding { nw: 2.0, sw: 2.0, ne: 0.0, se: 0.0 }
-                        } else {
-                            Rounding { nw: 0.0, sw: 0.0, ne: 2.0, se: 2.0 }
-                        };
                         let btn = egui::Button::new(
                             RichText::new(label)
                                 .size(10.0)
@@ -559,7 +552,7 @@ impl GameFarmerApp {
                         )
                         .fill(if is_active { theme::WHITE_BTN_BG } else { theme::BG_INPUT })
                         .stroke(Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG))
-                        .rounding(rounding);
+                        .rounding(Rounding::same(2.0));
 
                         if ui.add_sized(Vec2::new(76.0, 28.0), btn).clicked() {
                             self.app_mode = mode;
@@ -658,29 +651,47 @@ impl GameFarmerApp {
                     ui.painter().rect_filled(search_rect, Rounding::same(2.0), theme::BG_INPUT);
                     ui.painter().rect_stroke(search_rect, Rounding::same(2.0), Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG));
                     let search_inner = search_rect.shrink2(Vec2::new(8.0, 4.0));
-                    let mut search_ui = ui.new_child(
+                    let clear_w = 18.0;
+                    let has_query = !self.search_query.is_empty();
+                    let text_rect = if has_query {
+                        egui::Rect::from_min_max(
+                            search_inner.min,
+                            egui::pos2((search_inner.max.x - clear_w - 4.0).max(search_inner.min.x + 20.0), search_inner.max.y),
+                        )
+                    } else {
+                        search_inner
+                    };
+
+                    let mut text_ui = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(search_inner)
+                            .max_rect(text_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    let inner_w = if self.search_query.is_empty() {
-                        search_inner.width()
-                    } else {
-                        (search_inner.width() - 20.0).max(40.0)
-                    };
-                    search_ui.add(
+                    text_ui.set_clip_rect(text_rect);
+                    text_ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text(t.search_placeholder)
                             .frame(false)
-                            .desired_width(inner_w),
+                            .desired_width(text_rect.width()),
                     );
-                    if !self.search_query.is_empty() {
+
+                    if has_query {
+                        let clear_rect = egui::Rect::from_center_size(
+                            egui::pos2(search_inner.max.x - clear_w * 0.5, search_inner.center().y),
+                            Vec2::splat(clear_w),
+                        );
+                        let mut clear_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(clear_rect)
+                                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        );
+                        clear_ui.spacing_mut().button_padding = Vec2::ZERO;
                         let x_btn = egui::Button::new(
                             RichText::new("✕").size(10.0).color(theme::TEXT_MUTED),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE);
-                        if search_ui.add_sized(Vec2::new(16.0, 18.0), x_btn).clicked() {
+                        if clear_ui.add_sized(Vec2::splat(clear_w), x_btn).clicked() {
                             self.search_query.clear();
                         }
                     }

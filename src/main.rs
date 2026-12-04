@@ -60,14 +60,6 @@ fn get_running_process_names() -> HashSet<String> {
     HashSet::new()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct DbGame {
-    name: String,
-    exe: String,
-    #[serde(default)]
-    id: String,
-}
-
 #[derive(Clone, Debug)]
 struct ActiveGame {
     name: String,
@@ -112,6 +104,8 @@ mod anti_pause;
 mod tray;
 mod theme;
 mod icon_cache;
+mod db_sync;
+use db_sync::DbGame;
 mod ui;
 
 const ICON_RGBA: &[u8] = include_bytes!("../app_icon_64.rgba");
@@ -438,6 +432,7 @@ struct GameFarmerApp {
     last_search_query: String,
     filtered_indices: Vec<usize>,
     icon_cache: icon_cache::IconCache,
+    detectable_sync_rx: Option<std::sync::mpsc::Receiver<db_sync::DetectableSyncEvent>>,
 
     // Время работы (в минутах)
     interval_minutes: u32,
@@ -501,18 +496,7 @@ impl Default for GameFarmerApp {
         updater.check_github_update();
 
         let loaded_settings = AppSettings::load();
-        let mut all_games: Vec<DbGame> = serde_json::from_str(GAMES_DB_RAW).unwrap_or_default();
-        all_games.retain(|g| !g.name.trim().is_empty() && (!g.exe.trim().is_empty() || !g.id.trim().is_empty()));
-        // Заменяем непечатаемые иероглифы на читаемые названия
-        for g in &mut all_games {
-            g.name = clean_game_name(&g.name, &g.exe);
-        }
-        all_games.retain(|g| !g.name.trim().is_empty());
-        // Сортировка по алфавиту (A -> Z)
-        all_games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        // Дедупликация по названию
-        let mut seen = HashSet::new();
-        all_games.retain(|g| seen.insert(g.name.to_lowercase()));
+        let all_games = db_sync::load_initial_games(GAMES_DB_RAW, clean_game_name);
         let total_db_count = all_games.len();
 
         let logs = vec![format!(
@@ -536,7 +520,8 @@ impl Default for GameFarmerApp {
             search_query: String::new(),
             last_search_query: String::new(),
             filtered_indices: Vec::new(),
-            icon_cache: icon_cache::IconCache::new(),
+            icon_cache: icon_cache::IconCache::new(db_sync::load_cached_icon_meta()),
+            detectable_sync_rx: None,
             interval_minutes: loaded_settings.interval_minutes,
             batch_size: loaded_settings.batch_size,
             exclude_running_pc_games: loaded_settings.exclude_running_pc_games,
@@ -627,7 +612,7 @@ fn game_matches_query(name: &str, exe: &str, raw_query: &str) -> bool {
             "genshin", "honkai", "star rail", "zenless", "wuthering", "nikke",
             "blue archive", "infinity nikki", "reverse: 1999", "solo leveling",
             "endfield", "arknights", "fate", "pgr", "gray raven", "azur lane",
-            "snowbreak", "tower of fantasy", "brown dust", "yuanshen"
+            "snowbreak", "tower of fantasy", "brown dust", "yuanshen", "petit planet"
         ];
         if gacha_keywords.iter().any(|k| name_lower.contains(k) || exe_lower.contains(k)) {
             return true;
@@ -714,6 +699,13 @@ fn game_matches_query(name: &str, exe: &str, raw_query: &str) -> bool {
     if (q == "геншин" || q.starts_with("генш")) && (name_lower.contains("genshin") || exe_lower.contains("genshin")) { return true; }
     if (q == "хонкай" || q == "хср" || q == "стар рейл" || q.starts_with("хонк")) && (name_lower.contains("honkai") || name_lower.contains("star rail")) { return true; }
     if (q == "зенлесс" || q == "ззз" || q == "zzz" || q.starts_with("зенл")) && name_lower.contains("zenless") { return true; }
+    if (q == "пет пленет" || q == "пет планет" || q == "петпленет" || q == "петпланет"
+        || q == "петит пленет" || q == "петит планет" || q == "пэт пленет" || q == "пэт планет"
+        || q.starts_with("пет пл") || q.starts_with("петит пл"))
+        && (name_lower.contains("petit planet") || exe_lower.contains("petitplanet"))
+    {
+        return true;
+    }
     if (q == "вува" || q == "wuwa" || q == "вуву" || q.starts_with("вув")) && (name_lower.contains("wuthering") || exe_lower.contains("wuthering")) { return true; }
     if (q == "никке" || q.starts_with("никк")) && (name_lower.contains("nikke") || exe_lower.contains("nikke")) { return true; }
     if (q == "блю архив" || q == "блу архив" || q == "ba") && name_lower.contains("blue archive") { return true; }
@@ -898,6 +890,10 @@ impl GameFarmerApp {
         let (bg, fg) = theme::monogram_palette(game_name);
         cmd.env("DGF_ICON_BG", format!("{},{},{}", bg.r(), bg.g(), bg.b()));
         cmd.env("DGF_ICON_FG", format!("{},{},{}", fg.r(), fg.g(), fg.b()));
+    }
+
+    fn start_detectable_sync(&mut self, ctx: egui::Context) {
+        self.detectable_sync_rx = Some(db_sync::spawn_detectable_sync(ctx));
     }
 
     fn add_log(&mut self, text: &str) {
@@ -1416,6 +1412,20 @@ mod tests {
         assert!(!GameFarmerApp::is_detectable_win_exe(""));
         assert!(!GameFarmerApp::is_detectable_win_exe("game.app/Contents/MacOS/game"));
         assert!(GameFarmerApp::is_detectable_win_exe("gta6.exe"));
+        assert!(GameFarmerApp::is_detectable_win_exe("petitplanet.exe"));
+    }
+
+    #[test]
+    fn petit_planet_queries_matching() {
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет пленет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет планет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит пленет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит планет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petit planet"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petitplanet"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "гача"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "аниме"));
+        assert!(!game_matches_query("Genshin Impact", "genshinimpact.exe", "пет пленет"));
     }
 
     #[test]
@@ -1527,6 +1537,38 @@ impl eframe::App for GameFarmerApp {
             .is_some_and(|guard| guard.poll_show_requested());
         if show_from_second_instance {
             self.show_from_tray(ctx);
+        }
+
+        // Прием обновлений базы игр Discord (detectable API)
+        if let Some(rx) = &self.detectable_sync_rx {
+            match rx.try_recv() {
+                Ok(db_sync::DetectableSyncEvent::Updated { remote_games, icon_meta }) => {
+                    let current = std::mem::take(&mut self.all_games);
+                    let (merged, added_count) =
+                        db_sync::merge_games(current, remote_games, clean_game_name);
+                    let total = merged.len();
+                    self.all_games = merged;
+                    self.last_search_query.clear();
+                    self.icon_cache.update_remote_meta(icon_meta);
+                    if added_count > 0 {
+                        self.add_log(&format!(
+                            "База Discord обновлена: +{} новых игр (всего {}).",
+                            added_count, total
+                        ));
+                    } else {
+                        self.add_log(&format!("База Discord актуальна ({} игр).", total));
+                    }
+                    self.detectable_sync_rx = None;
+                }
+                Ok(db_sync::DetectableSyncEvent::Failed(err)) => {
+                    self.add_log(&err);
+                    self.detectable_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.detectable_sync_rx = None;
+                }
+            }
         }
 
         // Прием логов из фонового Heartbeat API воркера квестов
@@ -1712,6 +1754,7 @@ fn main() -> eframe::Result<()> {
                 app.single_instance = Some(guard);
             }
             app.init_tray(cc.egui_ctx.clone(), main_hwnd);
+            app.start_detectable_sync(cc.egui_ctx.clone());
             if autostart {
                 app.launch_random_batch();
             }

@@ -42,6 +42,7 @@ run_log.txt
 err.txt
 out.txt
 detectable.json
+games_db_cache.json
 
 # ==========================================
 # Python, Virtual Envs & Cache (Папка Python / .venv)
