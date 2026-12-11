@@ -832,6 +832,17 @@ impl GameFarmerApp {
     }
 
     fn render_single_game_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        if self.parallax_theme.is_enabled() {
+            let backdrop_rect = ui.available_rect_before_wrap();
+            self.parallax_backdrop.render(
+                self.parallax_theme,
+                ui.ctx(),
+                ui.painter(),
+                backdrop_rect,
+                self.catalog_scroll_y,
+            );
+        }
+
         // Обновление кэша фильтра и сортировки (сетка начинается сразу под тулбаром, как в ArtCraft)
         let clean_query = self.search_query.trim().to_lowercase();
         let sort_tag = match self.sort_mode {
@@ -930,7 +941,7 @@ impl GameFarmerApp {
 
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("games_grid_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, card_h, total_rows, |ui, row_range| {
@@ -974,6 +985,7 @@ impl GameFarmerApp {
                                         is_fav,
                                         is_active,
                                         self.interval_minutes,
+                                        self.parallax_theme,
                                         self.icon_cache.get_texture(&game.id),
                                         self.icon_cache.get_description(&game.id),
                                         &mut game_to_launch,
@@ -991,12 +1003,13 @@ impl GameFarmerApp {
                             painter.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.0_f32, color));
                         }
                     });
+                self.catalog_scroll_y = scroll_out.state.offset.y;
             });
         } else {
             let row_h = 44.0;
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("games_list_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, total_items, |ui, row_range| {
@@ -1031,6 +1044,7 @@ impl GameFarmerApp {
                                 is_fav,
                                 is_active,
                                 self.interval_minutes,
+                                self.parallax_theme,
                                 self.icon_cache.get_texture(&game.id),
                                 &mut game_to_launch,
                                 &mut fav_to_toggle,
@@ -1038,6 +1052,7 @@ impl GameFarmerApp {
                             );
                         }
                     });
+                self.catalog_scroll_y = scroll_out.state.offset.y;
             });
         }
 
@@ -1060,11 +1075,23 @@ impl GameFarmerApp {
     }
 
     fn render_random_batch_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        egui::ScrollArea::vertical()
+        if self.parallax_theme.is_enabled() {
+            let backdrop_rect = ui.available_rect_before_wrap();
+            self.parallax_backdrop.render(
+                self.parallax_theme,
+                ui.ctx(),
+                ui.painter(),
+                backdrop_rect,
+                self.random_batch_scroll_y,
+            );
+        }
+
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("random_batch_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let panel_frame = egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
+                    .fill(self.parallax_theme.quest_panel_fill())
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .rounding(Rounding::same(2.0))
                     .inner_margin(egui::Margin::symmetric(18.0, 16.0));
@@ -1258,6 +1285,7 @@ impl GameFarmerApp {
                                             t.broadcasting_badge,
                                             t.running_badge,
                                             &replace_label,
+                                            self.parallax_theme,
                                             icon_tex,
                                         ) {
                                             game_to_replace = Some(idx);
@@ -1273,20 +1301,35 @@ impl GameFarmerApp {
                     }
                 });
             });
+        self.random_batch_scroll_y = scroll_out.state.offset.y;
     }
 
     fn render_quests_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        if self.parallax_theme.is_enabled() {
+            let backdrop_rect = ui.available_rect_before_wrap();
+            self.parallax_backdrop.render(
+                self.parallax_theme,
+                ui.ctx(),
+                ui.painter(),
+                backdrop_rect,
+                self.quests_scroll_y,
+            );
+        }
+
         let mut quest_to_enroll: Option<String> = None;
         let mut quest_to_launch: Option<(crate::quest_api::DiscordQuestItem, bool)> = None;
         let mut launch_all_videos = false;
         let mut should_stop = false;
 
-        egui::ScrollArea::vertical()
+        let panel_fill = self.parallax_theme.quest_panel_fill();
+        let card_fill = self.parallax_theme.quest_card_fill();
+
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("quests_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let panel_frame = egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
+                    .fill(panel_fill)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .rounding(Rounding::same(2.0))
                     .inner_margin(egui::Margin::symmetric(18.0, 16.0));
@@ -1340,7 +1383,7 @@ impl GameFarmerApp {
                         ui.add_space(10.0);
 
                         let step_frame = egui::Frame::none()
-                            .fill(theme::BG_INPUT)
+                            .fill(card_fill)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                             .rounding(Rounding::same(2.0))
                             .inner_margin(egui::Margin::symmetric(14.0, 12.0));
@@ -1518,7 +1561,7 @@ impl GameFarmerApp {
                             };
 
                             let card_frame = egui::Frame::none()
-                                .fill(theme::BG_INPUT)
+                                .fill(card_fill)
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if is_active {
@@ -1753,6 +1796,7 @@ impl GameFarmerApp {
                     }
                 });
             });
+        self.quests_scroll_y = scroll_out.state.offset.y;
 
         if should_stop {
             self.stop_farming();
@@ -1769,11 +1813,23 @@ impl GameFarmerApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        egui::ScrollArea::vertical()
+        if self.parallax_theme.is_enabled() {
+            let backdrop_rect = ui.available_rect_before_wrap();
+            self.parallax_backdrop.render(
+                self.parallax_theme,
+                ui.ctx(),
+                ui.painter(),
+                backdrop_rect,
+                self.settings_scroll_y,
+            );
+        }
+
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("settings_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let panel_frame = egui::Frame::none()
-                    .fill(theme::BG_SURFACE)
+                    .fill(self.parallax_theme.quest_panel_fill())
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .rounding(Rounding::same(2.0))
                     .inner_margin(egui::Margin::symmetric(18.0, 16.0));
@@ -1857,6 +1913,33 @@ impl GameFarmerApp {
                         &mut self.minimize_to_tray,
                         RichText::new(t.minimize_to_tray).size(11.5).color(theme::TEXT_PRIMARY),
                     );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(t.settings_parallax_title.to_uppercase())
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (ptheme, label, w) in [
+                            (crate::parallax::ParallaxTheme::Off, t.parallax_off, 80.0),
+                            (crate::parallax::ParallaxTheme::ObsidianPhoenix, t.parallax_obsidian, 152.0),
+                            (crate::parallax::ParallaxTheme::ZzzPhoenix, t.parallax_zzz_phoenix, 200.0),
+                            (crate::parallax::ParallaxTheme::Tsaritsa, t.parallax_tsaritsa, 152.0),
+                            (crate::parallax::ParallaxTheme::EndfieldKay, t.parallax_endfield_kay, 146.0),
+                        ] {
+                            let is_cur = self.parallax_theme == ptheme;
+                            let btn = if is_cur {
+                                theme::white_primary_button(label)
+                            } else {
+                                theme::outline_button(label, theme::TEXT_SECONDARY)
+                            };
+                            if ui.add_sized(Vec2::new(w, 28.0), btn).clicked() {
+                                self.parallax_theme = ptheme;
+                            }
+                        }
+                    });
 
                     draw_h_divider(ui);
 
@@ -1882,7 +1965,7 @@ impl GameFarmerApp {
                         (OperatingMode::PhoenixAdvanced, t.mode_phoenix_adv_title, t.mode_phoenix_adv_desc),
                     ] {
                         let card_id = ui.make_persistent_id(("settings_mode_card", mode as u8));
-                        if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc) {
+                        if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc, self.parallax_theme) {
                             if mode == OperatingMode::PhoenixAdvanced {
                                 self.token_status = None;
                                 self.phoenix_verified_ready = false;
@@ -2145,6 +2228,7 @@ impl GameFarmerApp {
                     });
                 });
             });
+        self.settings_scroll_y = scroll_out.state.offset.y;
     }
 
     fn render_onboarding_modal(&mut self, ctx: &egui::Context, t: &I18n) {
@@ -2228,7 +2312,14 @@ impl GameFarmerApp {
                             (OperatingMode::PhoenixAdvanced, t.mode_phoenix_adv_title, t.mode_phoenix_adv_desc),
                         ] {
                             let card_id = ui.make_persistent_id(("onboarding_mode_card", mode as u8));
-                            if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc) {
+                            if render_mode_card(
+                                ui,
+                                card_id,
+                                self.operating_mode == mode,
+                                title,
+                                desc,
+                                crate::parallax::ParallaxTheme::Off,
+                            ) {
                                 if mode == OperatingMode::PhoenixAdvanced {
                                     self.token_status = None;
                                     self.phoenix_verified_ready = false;
@@ -2895,6 +2986,7 @@ impl GameFarmerApp {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_game_grid_card(
     ui: &mut egui::Ui,
     t: &I18n,
@@ -2906,6 +2998,7 @@ fn render_game_grid_card(
     is_fav: bool,
     is_active: bool,
     interval_minutes: u32,
+    parallax_theme: crate::parallax::ParallaxTheme,
     icon_tex: Option<&egui::TextureHandle>,
     rpc_desc: Option<&str>,
     game_to_launch: &mut Option<(String, String, String)>,
@@ -2916,11 +3009,7 @@ fn render_game_grid_card(
     let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(cell_w, card_h), egui::Sense::hover());
     let hovered = card_resp.hovered();
 
-    let bg = if hovered {
-        theme::BG_SURFACE_HOVER
-    } else {
-        theme::BG_SURFACE
-    };
+    let bg = parallax_theme.card_surface_colors(hovered);
     let highlight_border = if is_active {
         Some(theme::ACTIVE_GREEN_BORDER)
     } else if hovered {
@@ -3120,13 +3209,15 @@ fn render_game_list_row(
     is_fav: bool,
     is_active: bool,
     interval_minutes: u32,
+    parallax_theme: crate::parallax::ParallaxTheme,
     icon_tex: Option<&egui::TextureHandle>,
     game_to_launch: &mut Option<(String, String, String)>,
     fav_to_toggle: &mut Option<String>,
     should_stop: &mut bool,
 ) {
+    let row_fill = parallax_theme.card_surface_colors(false);
     let row_frame = egui::Frame::none()
-        .fill(theme::BG_SURFACE)
+        .fill(row_fill)
         .stroke(Stroke::new(1.0_f32, if is_active { theme::ACTIVE_GREEN_BORDER } else { theme::BORDER_SUBTLE }))
         .rounding(Rounding::ZERO)
         .inner_margin(egui::Margin::symmetric(12.0, 6.0));
@@ -3411,12 +3502,19 @@ fn render_active_batch_card(
     broadcasting_badge: &str,
     running_badge: &str,
     replace_label: &str,
+    parallax_theme: crate::parallax::ParallaxTheme,
     icon_tex: Option<&egui::TextureHandle>,
 ) -> bool {
     let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(cell_w, card_h), egui::Sense::hover());
     let hovered = card_resp.hovered();
 
-    let bg = if hovered {
+    let bg = if parallax_theme.is_enabled() {
+        if hovered {
+            parallax_theme.card_surface_colors(true)
+        } else {
+            parallax_theme.quest_card_fill()
+        }
+    } else if hovered {
         theme::BG_SURFACE_HOVER
     } else {
         theme::BG_INPUT
@@ -3519,10 +3617,17 @@ fn render_mode_card(
     selected: bool,
     title: &str,
     desc: &str,
+    parallax_theme: crate::parallax::ParallaxTheme,
 ) -> bool {
     let prev_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     let hover_t = ui.ctx().animate_bool_with_time(id, prev_hovered, 0.16);
-    let fill = lerp_color(theme::BG_INPUT, Color32::from_rgb(20, 24, 34), hover_t);
+    let base_fill = parallax_theme.quest_card_fill();
+    let hover_fill = if parallax_theme.is_enabled() {
+        parallax_theme.card_surface_colors(true)
+    } else {
+        Color32::from_rgb(20, 24, 34)
+    };
+    let fill = lerp_color(base_fill, hover_fill, hover_t);
     let border = if selected {
         lerp_color(theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT, hover_t * 0.6)
     } else {

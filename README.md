@@ -62,9 +62,10 @@
 - 🔄 **Бесшовное автообновление (In-Place Swap):**
   - Обновление исполняемого файла «на лету» без блокировок Windows (`ERROR_ACCESS_DENIED`).
   - Установка без всплывающих окон подтверждения UAC.
-- 🌍 **Мультиязычность и масштабирование UI:**
+- 🌍 **Мультиязычность, масштабирование UI и 2.5D-параллакс:**
   - Интерфейс и меню трея на 3 языках: Русский, Українська, English.
   - 4 масштаба интерфейса (100%, 115%, 130%, 145%) на нативном шрифте Windows Segoe UI.
+  - **2.5D RGBA параллакс-фон на всех вкладках:** 4 встроенные многослойные темы (*Obsidian Phoenix*, *ZZZ · Phoenix Reffaella*, *Genshin · Царица*, *Endfield · Kay*) + режим *Выкл* (0% нагрузки на отрисовку), с реакцией на курсор и прокрутку.
 
 ---
 
@@ -87,7 +88,7 @@
 - **Игровые квесты:** автоматический подбор `.exe`-заглушки из каталога (или `dummy_game.exe`), запуск IPC активности и фоновый `heartbeat`. Если квест поддерживает оба варианта (`ВИДЕО` или `ИГРА`), на карточке доступны обе кнопки.
 
 #### 4. Настройки (`⚙`)
-- Выбор языка интерфейса (включая меню трея) и масштаба UI.
+- Выбор языка интерфейса (включая меню трея), масштаба UI и 2.5D параллакс-фона (`Выкл` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Царица` / `Endfield · Kay`).
 - Переключение между 3 режимами работы: *Классический (Старый Discord)*, *Phoenix · без вкладки «Квесты» (Безопасный)* и *Продвинутый Phoenix (Токен из браузера)*.
 - Просмотр, маскировка точками (`Показать / Скрыть`), проверка через Discord API и DPAPI-шифрованное хранение токена в `settings.json` (в безопасном режиме блок скрыт, а токен удаляется).
 - Включение/отключение защиты запущенных на ПК игр и сворачивания в трей.
@@ -99,8 +100,8 @@
 ### 📦 Установка
 
 1. **Установщик EXE (рекомендуется):** скачайте `DiscordGameFarmer_Setup.exe` со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) и запустите — права администратора не требуются, установка выполняется в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` с ярлыками в меню «Пуск» и на Рабочем столе.
-2. **Установщик MSI:** `DiscordGameFarmer-v0.2.22-x64.msi` (стандартный пакет Windows Installer без требования UAC).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.22-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
+2. **Установщик MSI:** `DiscordGameFarmer-v0.2.23-x64.msi` (стандартный пакет Windows Installer без требования UAC).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.23-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
 
 ---
 
@@ -166,9 +167,10 @@ cargo test
 - 🔄 **Atomic In-Place Auto-Updater:**
   - In-place executable swap avoiding Windows file locks (`ERROR_ACCESS_DENIED`).
   - No administrator UAC prompts required.
-- 🌍 **Internationalization & Responsive UI:**
+- 🌍 **Internationalization, Responsive UI & 2.5D Parallax:**
   - Full UI and tray menu localization in 3 languages: Russian, Ukrainian, English.
   - 4 UI scale factors (100%, 115%, 130%, 145%) powered by native Windows Segoe UI typography.
+  - **4-Layer 2.5D RGBA Parallax Backdrops across all tabs:** 4 built-in themes (*Obsidian Phoenix*, *ZZZ · Phoenix Reffaella*, *Genshin · Tsaritsa*, *Endfield · Kay*) plus *Off* mode (0% idle overhead), reacting smoothly to pointer movement and scrolling.
 
 ---
 
@@ -190,7 +192,7 @@ cargo test
 - **Play / Activity / Stream Quests:** Automatically pairs the matching `.exe` stub (or `dummy_game.exe`) with Discord IPC and background quest heartbeats. Quests offering both Video and Play options show both launch buttons.
 
 #### 4. Settings (`⚙`)
-- Interface language (including tray menu) and UI scale adjustments.
+- Interface language (including tray menu), UI scale, and 2.5D parallax backdrop (`Off` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Tsaritsa` / `Endfield · Kay`).
 - Switch between 3 operating modes: *Classic Mode (Old Discord)*, *Phoenix · No Quests Tab (Safe)*, and *Advanced Phoenix (Browser Token)*.
 - Masked Discord token editor (`Show / Hide`), API validation, and Windows DPAPI-encrypted persistence in `settings.json` (hidden and purged when Safe mode is active).
 - Running PC game collision avoidance and minimize-to-tray toggles.
@@ -202,8 +204,8 @@ cargo test
 ### 📦 Installation
 
 1. **EXE Installer (recommended):** Download `DiscordGameFarmer_Setup.exe` from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) and run it (no admin UAC required; installs to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts).
-2. **MSI Installer:** `DiscordGameFarmer-v0.2.22-x64.msi` (per-user Windows Installer package).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.22-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
+2. **MSI Installer:** `DiscordGameFarmer-v0.2.23-x64.msi` (per-user Windows Installer package).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.23-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
 
 ---
 

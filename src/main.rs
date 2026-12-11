@@ -113,6 +113,7 @@ mod theme;
 mod icon_cache;
 mod db_sync;
 use db_sync::DbGame;
+mod parallax;
 mod ui;
 
 const ICON_RGBA: &[u8] = include_bytes!("../app_icon_64.rgba");
@@ -172,6 +173,10 @@ pub struct AppSettings {
     pub operating_mode: Option<OperatingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discord_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub parallax_enabled: bool,
+    #[serde(default)]
+    pub parallax_theme: Option<parallax::ParallaxTheme>,
 }
 
 fn default_language() -> Language { Language::Ru }
@@ -196,6 +201,8 @@ impl Default for AppSettings {
             safe_no_api_mode: true,
             operating_mode: Some(OperatingMode::PhoenixNoQuests),
             discord_token: None,
+            parallax_enabled: true,
+            parallax_theme: Some(parallax::ParallaxTheme::ObsidianPhoenix),
         }
     }
 }
@@ -208,6 +215,16 @@ impl AppSettings {
             OperatingMode::PhoenixNoQuests
         } else {
             OperatingMode::ClassicElectron
+        }
+    }
+
+    pub fn resolved_parallax_theme(&self) -> parallax::ParallaxTheme {
+        if let Some(theme) = self.parallax_theme {
+            theme
+        } else if self.parallax_enabled {
+            parallax::ParallaxTheme::ObsidianPhoenix
+        } else {
+            parallax::ParallaxTheme::Off
         }
     }
     fn file_path() -> PathBuf {
@@ -579,6 +596,14 @@ struct GameFarmerApp {
     main_hwnd: isize,
     tray_manager: Option<tray::TrayManager>,
     single_instance: Option<SingleInstanceGuard>,
+
+    // 2.5D параллакс-фон
+    parallax_theme: parallax::ParallaxTheme,
+    parallax_backdrop: parallax::ParallaxBackdrop,
+    catalog_scroll_y: f32,
+    random_batch_scroll_y: f32,
+    quests_scroll_y: f32,
+    settings_scroll_y: f32,
 }
 
 impl Default for GameFarmerApp {
@@ -726,6 +751,12 @@ impl Default for GameFarmerApp {
             add_game_pc_processes: Vec::new(),
             timer_attention_pending: false,
             updater,
+            parallax_theme: loaded_settings.resolved_parallax_theme(),
+            parallax_backdrop: parallax::ParallaxBackdrop::default(),
+            catalog_scroll_y: 0.0,
+            random_batch_scroll_y: 0.0,
+            quests_scroll_y: 0.0,
+            settings_scroll_y: 0.0,
             saved_settings: loaded_settings,
         }
     }
@@ -2419,6 +2450,8 @@ impl eframe::App for GameFarmerApp {
             safe_no_api_mode: !self.operating_mode.allow_api(),
             operating_mode: Some(self.operating_mode),
             discord_token: self.stored_encrypted_token.clone(),
+            parallax_enabled: self.parallax_theme.is_enabled(),
+            parallax_theme: Some(self.parallax_theme),
         };
         if current_settings != self.saved_settings {
             current_settings.save();
@@ -2428,7 +2461,12 @@ impl eframe::App for GameFarmerApp {
         // Не запрашиваем периодическую перерисовку, когда окно скрыто в трей:
         // на Windows скрытый HWND не получает WM_PAINT, и таймер зациклит winit в ControlFlow::Poll.
         if !self.is_hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            let parallax_active = self.parallax_theme.is_enabled();
+            if parallax_active {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
     }
 
