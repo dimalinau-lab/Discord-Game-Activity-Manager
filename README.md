@@ -49,11 +49,16 @@
 - 🛡️ **Защита ПК, системный трей и анти-пауза квестов:**
   - Процессы-заглушки потребляют **0% CPU** и **~1.5 МБ RAM**.
   - **Smart Protection:** программа автоматически сканирует запущенные на ПК процессы и исключает из ротации игры, в которые вы реально играете (CS2, Dota, Steam и т.д.).
-  - **Системный трей и Анти-пауза видео:** сворачивание в трей, быстрые действия из меню трея и встроенный патч анти-паузы видео Discord для квестов.
+  - **Системный трей и Анти-пауза видео:** сворачивание в трей, быстрые действия из меню трея и встроенный патч анти-паузы видео для старого клиента Discord (при активном Discord Phoenix секция автоматически скрывается).
+- 🔐 **3 режима работы и безопасное хранение токена (Windows DPAPI):**
+  - **Классический режим (Старый Discord · не Phoenix):** автоматически считывает локальную сессию (`DPAPI + AES-GCM`) и открывает вкладку «Квесты».
+  - **Phoenix · Без вкладки «Квесты» (Безопасный):** не использует токен и скрытые запросы в API; вкладка «Квесты» и блок токена скрываются, а сохранённый токен удаляется из `settings.json`.
+  - **Продвинутый Phoenix (Токен из браузера):** открывает пошаговую инструкцию со скриншотами, предупреждением о рисках, автоматической очисткой кавычек и проверкой через Discord API. Токен шифруется в `settings.json` через **Windows DPAPI** и скрывается точками в интерфейсе.
 - 🎯 **Вкладка «КВЕСТЫ» (Игры, Видео, Стримы и Активности):**
-  - Автоматическая синхронизация квестов вашего аккаунта из `/quests/@me` и промо-плейсментов `/quests/get-decisions` (`Discord`, `PTB`, `Canary`) через расшифровку локальной сессии (`DPAPI + AES-GCM`).
-  - Поддержка видео-квестов (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) с естественным темпом **1x в реальном времени** (шаг `8–12 сек` и паузы между квестами), игровых и стрим-квестов (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`, `STREAM_ON_DESKTOP`), а также отображение прочих платформ (`XBOX`, `PS`, `ACHIEVEMENT`).
+  - Синхронизация квестов аккаунта из `/quests/@me` и промо-плейсментов `/quests/get-decisions`.
+  - Поддержка видео-квестов (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) с умеренным ускорением **~1.25x** (шаг `8–10 сек` каждые `~6.4–8.0 сек`, буфер `+6 сек` и паузы между квестами), игровых и стрим-квестов (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`, `STREAM_ON_DESKTOP`), а также отображение прочих платформ (`XBOX`, `PS`, `ACHIEVEMENT`).
   - Принятие квестов (`ПРИНЯТЬ КВЕСТ`), двойной выбор (`▶ ВИДЕО` / `▶ ИГРА`), фильтры (`ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ`), скрытие выполненных и пакетный запуск **«▶ ПРОЙТИ ВСЕ ВИДЕО»**.
+- ➕ **Свои игры (`+ ИГРА`):** ручное добавление игр с подбором запущенного `.exe` процесса на ПК или автозаполнением по Discord App ID.
 - 🔄 **Бесшовное автообновление (In-Place Swap):**
   - Обновление исполняемого файла «на лету» без блокировок Windows (`ERROR_ACCESS_DENIED`).
   - Установка без всплывающих окон подтверждения UAC.
@@ -76,24 +81,26 @@
 - Таймер ротации автоматически сменяет пачки с заданным интервалом (`5–20 мин`), а отдельную игру в активной пачке можно заменить в один клик.
 
 #### 3. Вкладка «КВЕСТЫ»
-- Показывает активные, доступные и завершённые квесты вашего аккаунта Discord с наградами (`Orbs`, декорации и др.) и прогресс-барами.
+- Показывает активные, доступные и завершённые квесты вашего аккаунта Discord с наградами (`Orbs`, декорации и др.) и прогресс-барами (скрывается в безопасном режиме без токена).
 - **Фильтры:** `ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ` и переключатель `Скрыть выполненные`.
-- **Видео-квесты:** принятие и автоматическое воспроизведение прогресса в реальном времени `1x` (без подозрительных скачков), а также кнопка **«▶ ПРОЙТИ ВСЕ ВИДЕО»** для последовательного прохождения всех доступных видео-квестов.
+- **Видео-квесты:** принятие и автоматическое воспроизведение прогресса в темпе `~1.25x` (`8–10 сек` каждые `~6.4–8.0 сек` с буфером `+6 сек`), а также кнопка **«▶ ПРОЙТИ ВСЕ ВИДЕО»** для последовательного прохождения всех доступных видео-квестов.
 - **Игровые квесты:** автоматический подбор `.exe`-заглушки из каталога (или `dummy_game.exe`), запуск IPC активности и фоновый `heartbeat`. Если квест поддерживает оба варианта (`ВИДЕО` или `ИГРА`), на карточке доступны обе кнопки.
 
 #### 4. Настройки (`⚙`)
 - Выбор языка интерфейса (включая меню трея) и масштаба UI.
+- Переключение между 3 режимами работы: *Классический (Старый Discord)*, *Phoenix · без вкладки «Квесты» (Безопасный)* и *Продвинутый Phoenix (Токен из браузера)*.
+- Просмотр, маскировка точками (`Показать / Скрыть`), проверка через Discord API и DPAPI-шифрованное хранение токена в `settings.json` (в безопасном режиме блок скрыт, а токен удаляется).
 - Включение/отключение защиты запущенных на ПК игр и сворачивания в трей.
-- Включение/отключение анти-паузы видео Discord и перезапуск Discord в один клик.
+- Включение/отключение анти-паузы видео (для старого Discord) и перезапуск Discord в один клик.
 - Проверка и установка обновлений с GitHub в один клик.
 
 ---
 
 ### 📦 Установка
 
-1. Скачайте [DiscordGameFarmer_Setup.exe](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases/latest/download/DiscordGameFarmer_Setup.exe) со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases).
-2. Запустите файл установки (права администратора не требуются).
-3. Программа установится в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` и создаст ярлыки в меню «Пуск» и на Рабочем столе.
+1. **Установщик EXE (рекомендуется):** скачайте `DiscordGameFarmer_Setup.exe` со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) и запустите — права администратора не требуются, установка выполняется в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` с ярлыками в меню «Пуск» и на Рабочем столе.
+2. **Установщик MSI:** `DiscordGameFarmer-v0.2.22-x64.msi` (стандартный пакет Windows Installer без требования UAC).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.22-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
 
 ---
 
@@ -146,11 +153,16 @@ cargo test
 - 🛡️ **PC Protection, System Tray & Quest Video Anti-Pause:**
   - Stubs consume **0% CPU** and **~1.5 MB RAM**.
   - **Smart Protection:** Automatically scans running processes and ignores games currently played on your PC (e.g. CS2, Dota 2, Steam).
-  - **System Tray & Video Anti-Pause:** Minimize-to-tray, quick tray menu controls, and a built-in Discord video anti-pause patch for Quest playback.
+  - **System Tray & Video Anti-Pause:** Minimize-to-tray, quick tray controls, and a built-in video anti-pause patch for the classic Discord client (automatically hidden when Discord Phoenix is active).
+- 🔐 **3 Operating Modes & Windows DPAPI Token Storage:**
+  - **Classic Mode (Old Discord · Not Phoenix):** Automatically reads the local client session (`DPAPI + AES-GCM`) and enables the Quests tab.
+  - **Phoenix · No Quests Tab (Safe):** No token reading or hidden API requests; hides the Quests tab and token section and deletes any stored token from `settings.json`.
+  - **Advanced Phoenix (Browser Token):** Step-by-step setup modal with 4 screenshots, risk warning, automatic quote stripping, and Discord API verification. Tokens are encrypted in `settings.json` with **Windows DPAPI** and masked in the UI.
 - 🎯 **«QUESTS» Tab (Play, Video, Stream & Activity Quests):**
-  - Automatically syncs account quests from `/quests/@me` and targeted placements `/quests/get-decisions` (`Discord`, `PTB`, `Canary`) using local encrypted session token extraction (`DPAPI + AES-GCM`).
-  - Supports video quests (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) paced at a natural **1x real-time** cadence (`8–12s` progress intervals and natural pauses between batch quests), desktop/activity/stream quests (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`, `STREAM_ON_DESKTOP`), plus non-automatable platform badges (`XBOX`, `PS`, `ACHIEVEMENT`).
+  - Syncs account quests from `/quests/@me` and targeted placements `/quests/get-decisions`.
+  - Supports video quests (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) paced at a conservative **~1.25x** speed (`8–10s` steps every `~6.4–8.0s`, `+6s` enrollment buffer, and batch pauses), desktop/activity/stream quests (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`, `STREAM_ON_DESKTOP`), plus non-automatable platform badges (`XBOX`, `PS`, `ACHIEVEMENT`).
   - In-app quest enrollment, dual launch buttons (`▶ VIDEO` / `▶ PLAY`) when a quest allows both, filters (`ALL`, `AVAILABLE`, `VIDEO`, `PLAY`), hide-completed toggle, and one-click **«▶ COMPLETE ALL VIDEOS»** batch mode.
+- ➕ **Custom Games (`+ GAME`):** Add custom titles by picking a running `.exe` process or looking up metadata via Discord App ID.
 - 🔄 **Atomic In-Place Auto-Updater:**
   - In-place executable swap avoiding Windows file locks (`ERROR_ACCESS_DENIED`).
   - No administrator UAC prompts required.
@@ -172,24 +184,26 @@ cargo test
 - Rotates batches automatically on the configured interval (`5–20 min`), with single-click replacement for individual games in the active batch.
 
 #### 3. «QUESTS» Tab
-- Displays active, available, and completed Discord quests with reward badges (`Orbs`, decorations, etc.) and live progress bars.
+- Displays active, available, and completed Discord quests with reward badges (`Orbs`, decorations, etc.) and live progress bars (hidden in Safe No-Quests Phoenix mode).
 - **Filters:** `ALL`, `AVAILABLE`, `VIDEO`, `PLAY` plus a `Hide completed` toggle.
-- **Video Quests:** Enrolls and reports playback progress at natural `1x` real-time pacing (`8–12s` intervals), with a **«▶ COMPLETE ALL VIDEOS»** button to process all pending video quests sequentially.
+- **Video Quests:** Enrolls and reports playback progress at `~1.25x` pacing (`8–10s` steps every `~6.4–8.0s` with a `+6s` enrollment drift buffer), with a **«▶ COMPLETE ALL VIDEOS»** button to process all pending video quests sequentially.
 - **Play / Activity / Stream Quests:** Automatically pairs the matching `.exe` stub (or `dummy_game.exe`) with Discord IPC and background quest heartbeats. Quests offering both Video and Play options show both launch buttons.
 
 #### 4. Settings (`⚙`)
 - Interface language (including tray menu) and UI scale adjustments.
+- Switch between 3 operating modes: *Classic Mode (Old Discord)*, *Phoenix · No Quests Tab (Safe)*, and *Advanced Phoenix (Browser Token)*.
+- Masked Discord token editor (`Show / Hide`), API validation, and Windows DPAPI-encrypted persistence in `settings.json` (hidden and purged when Safe mode is active).
 - Running PC game collision avoidance and minimize-to-tray toggles.
-- Discord video anti-pause toggle and one-click Discord restart.
+- Discord video anti-pause toggle (old Discord client only) and one-click Discord restart.
 - One-click GitHub update check and upgrade.
 
 ---
 
 ### 📦 Installation
 
-1. Download [DiscordGameFarmer_Setup.exe](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases/latest/download/DiscordGameFarmer_Setup.exe) from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases).
-2. Run the installer (standard user privileges, no UAC prompt).
-3. Installs cleanly to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts.
+1. **EXE Installer (recommended):** Download `DiscordGameFarmer_Setup.exe` from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) and run it (no admin UAC required; installs to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts).
+2. **MSI Installer:** `DiscordGameFarmer-v0.2.22-x64.msi` (per-user Windows Installer package).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.22-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
 
 ---
 

@@ -57,6 +57,15 @@ struct DataBlob {
 
 #[link(name = "crypt32")]
 extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const DataBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut std::ffi::c_void,
+        p_prompt_struct: *mut std::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
     fn CryptUnprotectData(
         p_data_in: *const DataBlob,
         ppsz_data_descr: *mut *mut u16,
@@ -69,8 +78,105 @@ extern "system" {
     fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
+const DPAPI_PREFIX: &str = "dpapi:";
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    let in_blob = DataBlob {
+        cb_data: plaintext.len() as u32,
+        pb_data: plaintext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    unsafe {
+        if CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        ) != 0
+        {
+            let bytes =
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+}
+
+fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    let in_blob = DataBlob {
+        cb_data: ciphertext.len() as u32,
+        pb_data: ciphertext.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    unsafe {
+        if CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        ) != 0
+        {
+            let bytes =
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+}
+
+/// Шифрует токен через Windows DPAPI + Base64 с префиксом `dpapi:` для хранения в `settings.json`.
+pub fn encrypt_token_for_storage(token: &str) -> Option<String> {
+    let normalized = normalize_token_input(token);
+    if normalized.is_empty() {
+        return None;
+    }
+    let protected = dpapi_protect(normalized.as_bytes())?;
+    Some(format!("{}{}", DPAPI_PREFIX, BASE64.encode(protected)))
+}
+
+/// Расшифровывает токен из `settings.json` (поддерживает `dpapi:...` и обратную совместимость с открытым текстом).
+pub fn decrypt_token_from_storage(stored: &str) -> Option<String> {
+    let trimmed = stored.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(b64) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        let raw = BASE64.decode(b64.trim()).ok()?;
+        let plain = dpapi_unprotect(&raw)?;
+        let text = String::from_utf8(plain).ok()?;
+        let normalized = normalize_token_input(&text);
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        let normalized = normalize_token_input(trimmed);
+        (!normalized.is_empty()).then_some(normalized)
+    }
+}
+
+/// Переключатель чтения токена из локального Electron-клиента Discord.
+pub const ENABLE_ELECTRON_TOKEN_EXTRACT: bool = true;
+
 /// Извлечение токена Discord из зашифрованного локального хранилища Windows (DPAPI + AES-GCM)
 pub fn extract_discord_token() -> Option<String> {
+    if !ENABLE_ELECTRON_TOKEN_EXTRACT {
+        return None;
+    }
     let appdata = std::env::var("APPDATA").ok()?;
     for channel in ["discord", "discordptb", "discordcanary"] {
         if let Some(tok) = extract_token_from_channel(&appdata, channel) {
@@ -93,35 +199,7 @@ fn extract_token_from_channel(appdata: &str, channel: &str) -> Option<String> {
     }
 
     // DPAPI расшифровка мастер-ключа
-    let dpapi_bytes = &enc_key[5..];
-    let in_blob = DataBlob {
-        cb_data: dpapi_bytes.len() as u32,
-        pb_data: dpapi_bytes.as_ptr() as *mut u8,
-    };
-    let mut out_blob = DataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-
-    let master_key = unsafe {
-        if CryptUnprotectData(
-            &in_blob,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            &mut out_blob,
-        ) != 0
-        {
-            let key =
-                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
-            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
-            key
-        } else {
-            return None;
-        }
-    };
+    let master_key = dpapi_unprotect(&enc_key[5..])?;
 
     let leveldb_dir = base_dir.join(r"Local Storage\leveldb");
     let entries = fs::read_dir(leveldb_dir).ok()?;
@@ -192,6 +270,75 @@ fn verify_token(token: &str) -> bool {
     resp.is_ok()
 }
 
+pub enum TokenActionEvent {
+    Verified {
+        token: String,
+        result: Result<String, String>,
+    },
+    AutoDetected(Option<(String, String)>),
+}
+
+pub fn normalize_token_input(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '"' && *c != '\'' && !c.is_whitespace())
+        .collect()
+}
+
+pub fn verify_token_with_user(token: &str) -> Result<String, String> {
+    let token = normalize_token_input(token);
+    if token.is_empty() {
+        return Err("Empty token".to_string());
+    }
+    let resp = apply_discord_headers(
+        ureq::get("https://discord.com/api/v9/users/@me").timeout(Duration::from_secs(8)),
+        &token,
+    )
+    .call();
+    match resp {
+        Ok(r) => {
+            if let Ok(json) = r.into_json::<Value>() {
+                let global = json.get("global_name").and_then(|v| v.as_str()).unwrap_or("");
+                let username = json.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                if !global.is_empty() && !username.is_empty() && global != username {
+                    return Ok(format!("{} (@{})", global, username));
+                } else if !username.is_empty() {
+                    return Ok(format!("@{}", username));
+                }
+            }
+            Ok("OK".to_string())
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {}", code)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn spawn_verify_token(token: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<TokenActionEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let normalized = normalize_token_input(&token);
+        let result = verify_token_with_user(&normalized);
+        let _ = tx.send(TokenActionEvent::Verified {
+            token: normalized,
+            result,
+        });
+        ctx.request_repaint();
+    });
+    rx
+}
+
+pub fn spawn_auto_detect_token(ctx: egui::Context) -> std::sync::mpsc::Receiver<TokenActionEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let found = extract_discord_token().map(|tok| {
+            let label = verify_token_with_user(&tok).unwrap_or_else(|_| "OK".to_string());
+            (tok, label)
+        });
+        let _ = tx.send(TokenActionEvent::AutoDetected(found));
+        ctx.request_repaint();
+    });
+    rx
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestTaskKind {
     WatchVideo,
@@ -249,6 +396,7 @@ impl DiscordQuestItem {
 }
 
 pub enum QuestsSyncEvent {
+    TokenDiscovered(String),
     Loaded {
         token: Option<String>,
         quests: Result<Vec<DiscordQuestItem>, String>,
@@ -699,11 +847,18 @@ pub fn send_video_progress(
 
 pub fn spawn_quests_sync(
     cached_token: Option<String>,
+    allow_local_extract: bool,
     ctx: egui::Context,
 ) -> std::sync::mpsc::Receiver<QuestsSyncEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let token = cached_token.or_else(extract_discord_token);
+        let token = cached_token.or_else(|| {
+            if allow_local_extract {
+                extract_discord_token()
+            } else {
+                None
+            }
+        });
         let quests = match token.as_deref() {
             Some(tok) => fetch_all_quests(tok),
             None => Ok(Vec::new()),
@@ -749,6 +904,25 @@ fn jitter_ms(base_ms: u64, spread_ms: u64) -> u64 {
     base_ms + (Utc::now().timestamp_subsec_millis() as u64 % spread_ms)
 }
 
+const VIDEO_SPEED_MULTIPLIER: f64 = 1.25;
+const VIDEO_ENROLL_DRIFT_BUFFER_SECS: f64 = 6.0;
+
+fn compute_video_desired_ts(
+    cur_secs: u64,
+    start_secs: u64,
+    planned_step: u64,
+    elapsed_secs: f64,
+    since_enroll_secs: i64,
+    target: u64,
+) -> f64 {
+    let wall_max = start_secs as f64 + elapsed_secs * VIDEO_SPEED_MULTIPLIER;
+    let enroll_max = since_enroll_secs.max(0) as f64 + VIDEO_ENROLL_DRIFT_BUFFER_SECS;
+    (cur_secs as f64 + planned_step as f64)
+        .min(wall_max)
+        .min(enroll_max)
+        .min(target as f64)
+}
+
 fn run_video_quest_loop(
     token: &str,
     quest: &DiscordQuestItem,
@@ -778,24 +952,29 @@ fn run_video_quest_loop(
 
     while !stop_signal.load(Ordering::Relaxed) && cur_secs < target {
         let remaining = target.saturating_sub(cur_secs);
-        // Интервал 8–12 сек в темпе реального времени (1x), как плеер Discord
-        let planned_step = (8 + (Utc::now().timestamp_subsec_millis() % 5) as u64).min(remaining).max(1);
+        // Умеренное ускорение ~1.25x: шаг 8–10 сек раз в ~6.4–8 сек с буфером +6 сек
+        let planned_step = (8 + (Utc::now().timestamp_subsec_millis() % 3) as u64)
+            .min(remaining)
+            .max(1);
+        let base_wait_ms = ((planned_step as f64 / VIDEO_SPEED_MULTIPLIER) * 1000.0).round() as u64;
         let wait_ms = if remaining <= planned_step {
-            planned_step * 1000 + 350
+            base_wait_ms + 300
         } else {
-            planned_step * 1000
+            base_wait_ms
         };
 
         if !sleep_interruptible(stop_signal, wait_ms) {
             break;
         }
 
-        let wall_max = start_secs as f64 + watch_started.elapsed().as_secs_f64();
-        let enroll_max = (Utc::now().timestamp() - enrolled_unix).max(0) as f64 + 1.0;
-        let desired_ts = (cur_secs as f64 + planned_step as f64)
-            .min(wall_max)
-            .min(enroll_max)
-            .min(target as f64);
+        let desired_ts = compute_video_desired_ts(
+            cur_secs,
+            start_secs,
+            planned_step,
+            watch_started.elapsed().as_secs_f64(),
+            Utc::now().timestamp() - enrolled_unix,
+            target,
+        );
 
         if desired_ts <= cur_secs as f64 {
             continue;
@@ -1419,5 +1598,43 @@ mod tests {
         assert!(!promo.completed);
         let vt = promo.video_task.as_ref().unwrap();
         assert_eq!(vt.target_seconds, 45);
+    }
+
+    #[test]
+    fn normalize_token_input_strips_quotes_and_spaces() {
+        assert_eq!(normalize_token_input("  \"abc.def.ghi\"  "), "abc.def.ghi");
+        assert_eq!(normalize_token_input("'abc.def.ghi'"), "abc.def.ghi");
+        assert_eq!(normalize_token_input(" \"abc\".\"def\" "), "abc.def");
+        assert_eq!(normalize_token_input("   \"\"   "), "");
+    }
+
+    #[test]
+    fn dpapi_token_roundtrip_and_legacy_plaintext_compatibility() {
+        let secret = "sample.discord.token.12345";
+        let encrypted = encrypt_token_for_storage(secret).expect("dpapi encrypt");
+        assert!(encrypted.starts_with("dpapi:"));
+        assert!(!encrypted.contains(secret));
+        assert_eq!(
+            decrypt_token_from_storage(&encrypted).as_deref(),
+            Some(secret)
+        );
+        // Legacy plain-text compatibility
+        assert_eq!(decrypt_token_from_storage(secret).as_deref(), Some(secret));
+        assert_eq!(decrypt_token_from_storage("dpapi:not_valid_b64!"), None);
+    }
+
+    #[test]
+    fn video_progress_bounds_respect_speed_and_enroll_buffer() {
+        // After 7s elapsed on a freshly enrolled quest, wall_max = 8.75 and enroll_max = 13.0 -> full 8s step allowed
+        let ts = compute_video_desired_ts(0, 0, 8, 7.0, 7, 30);
+        assert!((ts - 8.0).abs() < 1e-6);
+
+        // If wall_max exceeds enroll_max (e.g. long freshly enrolled quest), enroll_max clamps to elapsed + 6s
+        let clamped = compute_video_desired_ts(40, 0, 10, 40.0, 40, 120);
+        assert!((clamped - 46.0).abs() < 1e-6);
+
+        // Never exceeds target
+        let capped = compute_video_desired_ts(25, 0, 10, 30.0, 60, 30);
+        assert!((capped - 30.0).abs() < 1e-6);
     }
 }

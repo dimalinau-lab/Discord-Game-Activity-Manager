@@ -116,6 +116,33 @@ use db_sync::DbGame;
 mod ui;
 
 const ICON_RGBA: &[u8] = include_bytes!("../app_icon_64.rgba");
+const PHOENIX_GUIDE_SLIDES: [&[u8]; 4] = [
+    include_bytes!("../assets/guide_step_1_devtools.png"),
+    include_bytes!("../assets/guide_step_2_device_btn.png"),
+    include_bytes!("../assets/guide_step_3_token_row.png"),
+    include_bytes!("../assets/guide_step_4_copy_value.png"),
+];
+
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum OperatingMode {
+    ClassicElectron,
+    PhoenixNoQuests,
+    PhoenixAdvanced,
+}
+
+impl OperatingMode {
+    pub fn quests_tab_visible(self) -> bool {
+        !matches!(self, Self::PhoenixNoQuests)
+    }
+
+    pub fn allow_api(self) -> bool {
+        !matches!(self, Self::PhoenixNoQuests)
+    }
+
+    pub fn allow_local_token_extract(self) -> bool {
+        matches!(self, Self::ClassicElectron)
+    }
+}
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -137,6 +164,14 @@ pub struct AppSettings {
     pub favorite_games: Vec<String>,
     #[serde(default)]
     pub random_only_favorites: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub safe_no_api_mode: bool,
+    #[serde(default)]
+    pub operating_mode: Option<OperatingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_token: Option<String>,
 }
 
 fn default_language() -> Language { Language::Ru }
@@ -157,11 +192,24 @@ impl Default for AppSettings {
             farmed_history: Vec::new(),
             favorite_games: Vec::new(),
             random_only_favorites: false,
+            onboarding_completed: false,
+            safe_no_api_mode: true,
+            operating_mode: Some(OperatingMode::PhoenixNoQuests),
+            discord_token: None,
         }
     }
 }
 
 impl AppSettings {
+    pub fn resolved_operating_mode(&self) -> OperatingMode {
+        if let Some(mode) = self.operating_mode {
+            mode
+        } else if self.safe_no_api_mode {
+            OperatingMode::PhoenixNoQuests
+        } else {
+            OperatingMode::ClassicElectron
+        }
+    }
     fn file_path() -> PathBuf {
         if let Ok(curr_exe) = std::env::current_exe() {
             if let Some(parent) = curr_exe.parent() {
@@ -477,6 +525,11 @@ struct GameFarmerApp {
 
     // Автоматический Heartbeat для квестов Discord и вкладка «Квесты»
     discord_token: Option<String>,
+    stored_encrypted_token: Option<String>,
+    token_input: String,
+    token_revealed: bool,
+    token_status: Option<(bool, String)>,
+    token_action_rx: Option<std::sync::mpsc::Receiver<quest_api::TokenActionEvent>>,
     quest_stop_signal: Option<Arc<AtomicBool>>,
     quest_log_sender: std::sync::mpsc::Sender<String>,
     quest_log_receiver: std::sync::mpsc::Receiver<String>,
@@ -492,6 +545,29 @@ struct GameFarmerApp {
     quests_event_tx: std::sync::mpsc::Sender<quest_api::QuestsSyncEvent>,
     quests_event_rx: std::sync::mpsc::Receiver<quest_api::QuestsSyncEvent>,
     anti_pause_active: bool,
+    discord_client_status: anti_pause::DiscordClientStatus,
+    ipc_status: discord_ipc::IpcStatus,
+    last_discord_status_refresh: Instant,
+
+    // Онбординг, режим работы, свои игры и уведомление по таймеру
+    onboarding_completed: bool,
+    show_onboarding_modal: bool,
+    operating_mode: OperatingMode,
+    show_phoenix_token_modal: bool,
+    pending_phoenix_activate: bool,
+    phoenix_verified_ready: bool,
+    phoenix_guide_step: usize,
+    phoenix_guide_zoomed: bool,
+    phoenix_guide_textures: [Option<egui::TextureHandle>; 4],
+    custom_games: Vec<DbGame>,
+    show_add_game_modal: bool,
+    add_game_name: String,
+    add_game_exe: String,
+    add_game_id: String,
+    add_game_status: Option<(bool, String)>,
+    add_game_lookup_rx: Option<std::sync::mpsc::Receiver<Result<db_sync::PublicAppRpcInfo, String>>>,
+    add_game_pc_processes: Vec<String>,
+    timer_attention_pending: bool,
 
     // Автообновление
     updater: AutoUpdater,
@@ -513,15 +589,56 @@ impl Default for GameFarmerApp {
         updater.check_github_update();
 
         let loaded_settings = AppSettings::load();
+        let initial_operating_mode = loaded_settings.resolved_operating_mode();
+        let raw_stored_token = if initial_operating_mode.allow_api() {
+            loaded_settings
+                .discord_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let initial_token = raw_stored_token.and_then(quest_api::decrypt_token_from_storage);
+        // Если токен лежал в открытом виде (без dpapi:), сразу перешифровываем его для автосохранения
+        let initial_encrypted_token = match (raw_stored_token, initial_token.as_deref()) {
+            (Some(raw), Some(_)) if raw.starts_with("dpapi:") => Some(raw.to_string()),
+            (_, Some(plain)) => quest_api::encrypt_token_for_storage(plain),
+            _ => None,
+        };
+        let custom_games = db_sync::load_custom_games();
         let all_games = db_sync::load_initial_games(GAMES_DB_RAW, clean_game_name);
         let total_db_count = all_games.len();
 
         let init_t = get_i18n(loaded_settings.language);
-        let logs = vec![format!(
-            "[{}] {}",
-            Local::now().format("%H:%M:%S"),
-            init_t.log_db_loaded.replace("{1}", &total_db_count.to_string())
-        )];
+        let discord_ipc = DiscordIpc::new();
+        let ipc_status = discord_ipc.status();
+        let discord_client_status = anti_pause::detect_discord_client_status();
+        let ipc_info = if ipc_status.available_pipes.is_empty() {
+            "нет".to_string()
+        } else {
+            ipc_status
+                .available_pipes
+                .iter()
+                .map(|p| format!("discord-ipc-{}", p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let logs = vec![
+            format!(
+                "[{}] {}",
+                Local::now().format("%H:%M:%S"),
+                init_t.log_db_loaded.replace("{1}", &total_db_count.to_string())
+            ),
+            format!(
+                "[{}] {} {} | {} {}",
+                Local::now().format("%H:%M:%S"),
+                init_t.discord_client_label,
+                discord_client_status.format_summary(init_t.discord_client_not_found),
+                init_t.ipc_pipe_label,
+                ipc_info
+            ),
+        ];
 
         let (quest_log_sender, quest_log_receiver) = std::sync::mpsc::channel();
         let (quests_event_tx, quests_event_rx) = std::sync::mpsc::channel();
@@ -565,8 +682,13 @@ impl Default for GameFarmerApp {
             main_hwnd: 0,
             tray_manager: None,
             single_instance: None,
-            discord_ipc: DiscordIpc::new(),
-            discord_token: None,
+            discord_ipc,
+            discord_token: initial_token.clone(),
+            stored_encrypted_token: initial_encrypted_token,
+            token_input: initial_token.unwrap_or_default(),
+            token_revealed: false,
+            token_status: None,
+            token_action_rx: None,
             quest_stop_signal: None,
             quest_log_sender,
             quest_log_receiver,
@@ -582,6 +704,27 @@ impl Default for GameFarmerApp {
             quests_event_tx,
             quests_event_rx,
             anti_pause_active: anti_pause::is_anti_pause_installed(),
+            discord_client_status,
+            ipc_status,
+            last_discord_status_refresh: Instant::now(),
+            onboarding_completed: loaded_settings.onboarding_completed,
+            show_onboarding_modal: !loaded_settings.onboarding_completed,
+            operating_mode: initial_operating_mode,
+            show_phoenix_token_modal: false,
+            pending_phoenix_activate: false,
+            phoenix_verified_ready: false,
+            phoenix_guide_step: 0,
+            phoenix_guide_zoomed: false,
+            phoenix_guide_textures: [None, None, None, None],
+            custom_games,
+            show_add_game_modal: false,
+            add_game_name: String::new(),
+            add_game_exe: String::new(),
+            add_game_id: String::new(),
+            add_game_status: None,
+            add_game_lookup_rx: None,
+            add_game_pc_processes: Vec::new(),
+            timer_attention_pending: false,
             updater,
             saved_settings: loaded_settings,
         }
@@ -931,6 +1074,78 @@ impl GameFarmerApp {
         cmd.env("DGF_ICON_FG", format!("{},{},{}", fg.r(), fg.g(), fg.b()));
     }
 
+    pub(crate) fn open_add_game_modal(&mut self) {
+        let mut procs: Vec<String> = get_running_process_names()
+            .into_iter()
+            .filter(|p| p.ends_with(".exe"))
+            .collect();
+        procs.sort();
+        procs.dedup();
+        self.add_game_pc_processes = procs;
+        self.add_game_status = None;
+        self.show_add_game_modal = true;
+    }
+
+    pub(crate) fn add_or_update_custom_game(
+        &mut self,
+        name: String,
+        exe: String,
+        app_id: String,
+    ) -> Result<(), String> {
+        let clean_name = name.trim().to_string();
+        let clean_exe = Self::clean_exe_name(&exe);
+        let clean_id = app_id.trim().to_string();
+
+        if clean_name.is_empty() {
+            return Err("Укажите название игры".to_string());
+        }
+        if !Self::is_detectable_win_exe(&clean_exe) && clean_id.is_empty() {
+            return Err("Укажите имя файла .exe или App ID".to_string());
+        }
+        if !clean_id.is_empty() && !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("App ID должен состоять только из цифр".to_string());
+        }
+
+        let new_entry = DbGame {
+            name: clean_name.clone(),
+            exe: clean_exe,
+            id: clean_id.clone(),
+        };
+
+        if let Some(existing) = self.custom_games.iter_mut().find(|g| {
+            (!clean_id.is_empty() && g.id == clean_id)
+                || g.name.eq_ignore_ascii_case(&clean_name)
+        }) {
+            *existing = new_entry.clone();
+        } else {
+            self.custom_games.push(new_entry.clone());
+        }
+
+        db_sync::save_custom_games(&self.custom_games)?;
+        let current = std::mem::take(&mut self.all_games);
+        let (merged, _) = db_sync::merge_games(self.custom_games.clone(), current, clean_game_name);
+        self.all_games = merged;
+        self.last_search_query.clear();
+        if !clean_id.is_empty() {
+            self.icon_cache.ensure_requested(&clean_id);
+        }
+        let t = get_i18n(self.language);
+        self.add_log(&t.add_game_saved_log.replace("{1}", &clean_name));
+        Ok(())
+    }
+
+    pub(crate) fn remove_custom_game(&mut self, name: &str, exe: &str) {
+        self.custom_games
+            .retain(|g| !(g.name.eq_ignore_ascii_case(name) && g.exe.eq_ignore_ascii_case(exe)));
+        let _ = db_sync::save_custom_games(&self.custom_games);
+        self.all_games
+            .retain(|g| !(g.name.eq_ignore_ascii_case(name) && g.exe.eq_ignore_ascii_case(exe)));
+        let current = std::mem::take(&mut self.all_games);
+        let (merged, _) = db_sync::merge_games(self.custom_games.clone(), current, clean_game_name);
+        self.all_games = merged;
+        self.last_search_query.clear();
+    }
+
     pub(crate) fn start_detectable_sync(&mut self, ctx: egui::Context) {
         if self.detectable_sync_rx.is_some() {
             return;
@@ -939,14 +1154,15 @@ impl GameFarmerApp {
     }
 
     pub(crate) fn start_quests_sync(&mut self, ctx: egui::Context) {
-        if self.quests_loading {
+        if !self.operating_mode.allow_api() || self.quests_loading {
             return;
         }
         self.quests_loading = true;
         self.quests_error = None;
         let cached_token = self.discord_token.clone();
+        let allow_local = self.operating_mode.allow_local_token_extract();
         let tx = self.quests_event_tx.clone();
-        let rx = quest_api::spawn_quests_sync(cached_token, ctx.clone());
+        let rx = quest_api::spawn_quests_sync(cached_token, allow_local, ctx.clone());
         std::thread::spawn(move || {
             if let Ok(ev) = rx.recv() {
                 let _ = tx.send(ev);
@@ -1306,6 +1522,9 @@ impl GameFarmerApp {
                 }
                 let child_pid = child.id();
                 if !app_id.is_empty() {
+                    if discord_ipc::scan_available_ipc_pipes().is_empty() {
+                        self.add_log("Внимание: канал Discord IPC (discord-ipc-*) не найден — RPC-статус появится после запуска Discord.");
+                    }
                     self.discord_ipc.set_activity(&app_id, &clean_title, "In Game", Some(child_pid));
                 }
                 self.running_processes.push(RunningProcess {
@@ -1326,17 +1545,28 @@ impl GameFarmerApp {
                         .replace("{3}", &child_pid.to_string()),
                 );
 
-                // 2. Асинхронная проверка и запуск Heartbeat-воркера квеста в фоне (без задержки UI)
-                if !app_id.is_empty() {
+                // 2. Асинхронная проверка и запуск Heartbeat-воркера квеста в фоне (только вне безопасного режима)
+                if self.operating_mode.allow_api() && !app_id.is_empty() {
                     let cached_token = self.discord_token.clone();
+                    let allow_local = self.operating_mode.allow_local_token_extract();
                     let current_interval = self.interval_minutes;
                     let stop_sig = Arc::new(AtomicBool::new(false));
                     self.quest_stop_signal = Some(Arc::clone(&stop_sig));
                     let log_tx = self.quest_log_sender.clone();
                     let ev_tx = self.quests_event_tx.clone();
                     std::thread::spawn(move || {
-                        let Some(token) = cached_token.or_else(quest_api::extract_discord_token) else {
-                            return;
+                        let token = match cached_token {
+                            Some(tok) => tok,
+                            None => {
+                                if !allow_local {
+                                    return;
+                                }
+                                let Some(tok) = quest_api::extract_discord_token() else {
+                                    return;
+                                };
+                                let _ = ev_tx.send(quest_api::QuestsSyncEvent::TokenDiscovered(tok.clone()));
+                                tok
+                            }
                         };
                         if stop_sig.load(Ordering::Relaxed) {
                             return;
@@ -1499,6 +1729,9 @@ impl GameFarmerApp {
         self.last_ipc_rotation = Instant::now();
 
         if let (Some(app_id), Some(game_name)) = (first_game_id, first_game_name) {
+            if discord_ipc::scan_available_ipc_pipes().is_empty() {
+                self.add_log("Внимание: канал Discord IPC (discord-ipc-*) не найден — RPC-статус появится после запуска Discord.");
+            }
             let first_pid = self.running_processes.first().map(|rp| rp.child.id());
             self.discord_ipc.set_activity(&app_id, &game_name, "In Game", first_pid);
         }
@@ -1518,6 +1751,9 @@ impl GameFarmerApp {
         match self.app_mode {
             AppMode::SingleGame | AppMode::Quests | AppMode::Settings => {
                 self.stop_farming();
+                self.timer_attention_pending = true;
+                let t = get_i18n(self.language);
+                self.add_log(t.log_timer_reward_ready);
             }
             AppMode::RandomBatch => {
                 let t = get_i18n(self.language);
@@ -1612,6 +1848,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_deserialize_without_discord_token_field() {
+        let legacy_json = r#"{
+            "language": "Ru",
+            "ui_scale": "Normal",
+            "interval_minutes": 15,
+            "batch_size": 8
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert_eq!(parsed.discord_token, None);
+    }
+
+    #[test]
+    fn operating_mode_capabilities_and_legacy_migration() {
+        assert!(!OperatingMode::PhoenixNoQuests.quests_tab_visible());
+        assert!(!OperatingMode::PhoenixNoQuests.allow_api());
+        assert!(!OperatingMode::PhoenixNoQuests.allow_local_token_extract());
+
+        assert!(OperatingMode::ClassicElectron.quests_tab_visible());
+        assert!(OperatingMode::ClassicElectron.allow_api());
+        assert!(OperatingMode::ClassicElectron.allow_local_token_extract());
+
+        assert!(OperatingMode::PhoenixAdvanced.quests_tab_visible());
+        assert!(OperatingMode::PhoenixAdvanced.allow_api());
+        assert!(!OperatingMode::PhoenixAdvanced.allow_local_token_extract());
+
+        let legacy_classic: AppSettings =
+            serde_json::from_str(r#"{"safe_no_api_mode": false}"#).expect("legacy classic");
+        assert_eq!(legacy_classic.resolved_operating_mode(), OperatingMode::ClassicElectron);
+
+        let legacy_safe: AppSettings =
+            serde_json::from_str(r#"{"safe_no_api_mode": true}"#).expect("legacy safe");
+        assert_eq!(legacy_safe.resolved_operating_mode(), OperatingMode::PhoenixNoQuests);
+
+        let explicit_adv: AppSettings = serde_json::from_str(
+            r#"{"safe_no_api_mode": false, "operating_mode": "PhoenixAdvanced"}"#,
+        )
+        .expect("explicit phoenix advanced");
+        assert_eq!(explicit_adv.resolved_operating_mode(), OperatingMode::PhoenixAdvanced);
+    }
+
+    #[test]
+    fn settings_roundtrip_with_discord_token() {
+        let mut cfg = AppSettings::default();
+        cfg.discord_token = Some("test.token.value".to_string());
+        let json = serde_json::to_string(&cfg).expect("serialize settings");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed.discord_token.as_deref(), Some("test.token.value"));
+    }
+
+    #[test]
     fn sync_stub_file_refreshes_same_size_stale_stub() {
         let dir = std::env::temp_dir().join(format!("dgf_stub_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1676,7 +1962,7 @@ mod tests {
         let mut lock = fonts.lock();
         let samples = [
             "🎮", "🎯", "✨", "⚠️", "⏹", "★", "☆", "●", "○", "💥", "⚡", "📦", "🎨",
-            "↻", "☰", "⊞", "❐", "□", "✕", "⚙", "▲", "▼", "↗", "←", "■", "—",
+            "↻", "☰", "⊞", "❐", "□", "✕", "⚙", "▲", "▼", "↗", "←", "→", "■", "—",
         ];
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let font_id = egui::FontId::new(14.0, family.clone());
@@ -1772,8 +2058,10 @@ impl eframe::App for GameFarmerApp {
             match rx.try_recv() {
                 Ok(db_sync::DetectableSyncEvent::Updated { remote_games, icon_meta }) => {
                     let current = std::mem::take(&mut self.all_games);
+                    let (with_custom, _) =
+                        db_sync::merge_games(self.custom_games.clone(), current, clean_game_name);
                     let (merged, added_count) =
-                        db_sync::merge_games(current, remote_games, clean_game_name);
+                        db_sync::merge_games(with_custom, remote_games, clean_game_name);
                     let total = merged.len();
                     self.all_games = merged;
                     self.last_search_query.clear();
@@ -1804,10 +2092,13 @@ impl eframe::App for GameFarmerApp {
         // Прием событий вкладки квестов и фоновой проверки токена
         while let Ok(ev) = self.quests_event_rx.try_recv() {
             match ev {
+                quest_api::QuestsSyncEvent::TokenDiscovered(tok) => {
+                    self.sync_discovered_token(tok);
+                }
                 quest_api::QuestsSyncEvent::Loaded { token, quests } => {
                     self.quests_loading = false;
                     if let Some(tok) = token {
-                        self.discord_token = Some(tok);
+                        self.sync_discovered_token(tok);
                     }
                     match quests {
                         Ok(items) => {
@@ -1927,6 +2218,64 @@ impl eframe::App for GameFarmerApp {
             self.add_log(&msg);
         }
 
+        // Опрос результата проверки или автопоиска токена в настройках
+        if let Some(rx) = &self.token_action_rx {
+            match rx.try_recv() {
+                Ok(quest_api::TokenActionEvent::Verified { token, result }) => {
+                    self.token_action_rx = None;
+                    let t = get_i18n(self.language);
+                    match result {
+                        Ok(account_label) => {
+                            if self.operating_mode.allow_api() || self.pending_phoenix_activate {
+                                self.apply_token(Some(token.clone()));
+                                self.token_input = token;
+                                let msg = t.token_valid_saved.replace("{1}", &account_label);
+                                self.token_status = Some((true, msg.clone()));
+                                self.add_log(&msg);
+                                if self.pending_phoenix_activate {
+                                    self.pending_phoenix_activate = false;
+                                    self.phoenix_verified_ready = true;
+                                    self.set_operating_mode(OperatingMode::PhoenixAdvanced, &ctx);
+                                } else if self.operating_mode.allow_api() && !self.quests_loading {
+                                    self.start_quests_sync(ctx.clone());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_phoenix_activate = false;
+                            self.phoenix_verified_ready = false;
+                            let msg = t.token_invalid_err.replace("{1}", &err);
+                            self.token_status = Some((false, msg.clone()));
+                            self.add_log(&msg);
+                        }
+                    }
+                }
+                Ok(quest_api::TokenActionEvent::AutoDetected(found)) => {
+                    self.token_action_rx = None;
+                    if self.operating_mode.allow_api() {
+                        let t = get_i18n(self.language);
+                        if let Some((token, account_label)) = found {
+                            self.apply_token(Some(token.clone()));
+                            self.token_input = token;
+                            let msg = t.token_autodetected_msg.replace("{1}", &account_label);
+                            self.token_status = Some((true, msg.clone()));
+                            self.add_log(&msg);
+                            if !self.quests_loading {
+                                self.start_quests_sync(ctx.clone());
+                            }
+                        } else {
+                            self.token_status = Some((false, t.token_not_found_in_discord.to_string()));
+                            self.add_log(t.token_not_found_in_discord);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.token_action_rx = None;
+                }
+            }
+        }
+
         // Опрос статуса автообновления
         let update_outcome = self.updater.poll();
         if let Some(log_msg) = update_outcome.log {
@@ -1990,6 +2339,69 @@ impl eframe::App for GameFarmerApp {
             }
         }
 
+        // Периодически отслеживаем активный клиент Discord (Electron / Phoenix) и RPC pipe
+        if self.last_discord_status_refresh.elapsed() >= Duration::from_secs(2) {
+            let new_client = anti_pause::detect_discord_client_status();
+            let new_ipc = self.discord_ipc.status();
+            if new_client.running_kind != self.discord_client_status.running_kind
+                || new_client.running_exe_path != self.discord_client_status.running_exe_path
+            {
+                let t = get_i18n(self.language);
+                self.add_log(&format!(
+                    "{} {}",
+                    t.discord_client_label,
+                    new_client.format_summary(t.discord_client_not_found)
+                ));
+                self.anti_pause_active = anti_pause::is_anti_pause_installed();
+            }
+            self.discord_client_status = new_client;
+            self.ipc_status = new_ipc;
+            self.last_discord_status_refresh = Instant::now();
+        }
+
+        // Прием публичного поиска игры по App ID (/applications/{id}/rpc)
+        if let Some(rx) = &self.add_game_lookup_rx {
+            match rx.try_recv() {
+                Ok(Ok(info)) => {
+                    if let Some(name) = info.name {
+                        self.add_game_name = name;
+                    }
+                    if let Some(hash) = info.icon_hash {
+                        let clean_id = self.add_game_id.trim().to_string();
+                        if !clean_id.is_empty() {
+                            let mut map = std::collections::HashMap::new();
+                            map.insert(
+                                clean_id.clone(),
+                                icon_cache::AppIconMeta {
+                                    icon_hash: Some(hash),
+                                    cover_image_hash: None,
+                                    steam_id: None,
+                                },
+                            );
+                            self.icon_cache.update_remote_meta(map);
+                            self.icon_cache.ensure_requested(&clean_id);
+                        }
+                    }
+                    self.add_game_status = Some((true, "Данные игры получены из Discord".to_string()));
+                    self.add_game_lookup_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.add_game_status = Some((false, err));
+                    self.add_game_lookup_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.add_game_lookup_rx = None;
+                }
+            }
+        }
+
+        if std::mem::take(&mut self.timer_attention_pending) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+
         self.render_artcraft_ui(ctx);
 
         // Автоматическое сохранение настроек при их изменении
@@ -2003,6 +2415,10 @@ impl eframe::App for GameFarmerApp {
             farmed_history: self.farmed_history_names.iter().cloned().collect(),
             favorite_games: self.favorite_games.iter().cloned().collect(),
             random_only_favorites: self.random_only_favorites,
+            onboarding_completed: self.onboarding_completed,
+            safe_no_api_mode: !self.operating_mode.allow_api(),
+            operating_mode: Some(self.operating_mode),
+            discord_token: self.stored_encrypted_token.clone(),
         };
         if current_settings != self.saved_settings {
             current_settings.save();
@@ -2124,11 +2540,93 @@ fn main() -> eframe::Result<()> {
             }
             app.init_tray(cc.egui_ctx.clone(), main_hwnd);
             app.start_detectable_sync(cc.egui_ctx.clone());
-            app.start_quests_sync(cc.egui_ctx.clone());
+            if app.operating_mode.allow_api() {
+                app.start_quests_sync(cc.egui_ctx.clone());
+            }
             if autostart {
                 app.launch_random_batch();
             }
             Ok(Box::new(app))
         }),
     )
+}
+
+impl GameFarmerApp {
+    pub(crate) fn ensure_phoenix_guide_texture(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+    ) -> Option<&egui::TextureHandle> {
+        let slot = self.phoenix_guide_textures.get_mut(idx)?;
+        if slot.is_none() {
+            let bytes = PHOENIX_GUIDE_SLIDES.get(idx)?;
+            if let Ok(img) = image::load_from_memory(bytes) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                *slot = Some(ctx.load_texture(
+                    format!("phoenix_guide_slide_{}", idx),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        slot.as_ref()
+    }
+
+    pub(crate) fn clear_token_state(&mut self) {
+        self.apply_token(None);
+        self.token_input.clear();
+        self.token_revealed = false;
+        self.token_status = None;
+        self.token_action_rx = None;
+        self.pending_phoenix_activate = false;
+        self.phoenix_verified_ready = false;
+        self.quests_list.clear();
+        self.quests_error = None;
+        self.quests_loading = false;
+    }
+
+    pub(crate) fn set_operating_mode(&mut self, mode: OperatingMode, ctx: &egui::Context) {
+        self.operating_mode = mode;
+        if !mode.allow_api() {
+            self.clear_token_state();
+        }
+        if !mode.quests_tab_visible() {
+            if self.app_mode == AppMode::Quests {
+                self.app_mode = AppMode::SingleGame;
+            }
+            if self.prev_mode == AppMode::Quests {
+                self.prev_mode = AppMode::SingleGame;
+            }
+        } else if self.quests_list.is_empty() && !self.quests_loading {
+            self.start_quests_sync(ctx.clone());
+        }
+    }
+
+    pub(crate) fn apply_token(&mut self, token: Option<String>) {
+        let normalized = token
+            .as_deref()
+            .map(quest_api::normalize_token_input)
+            .filter(|s| !s.is_empty());
+        self.stored_encrypted_token = normalized
+            .as_deref()
+            .and_then(quest_api::encrypt_token_for_storage);
+        self.discord_token = normalized;
+    }
+
+    fn sync_discovered_token(&mut self, token: String) {
+        if !self.operating_mode.allow_api() {
+            return;
+        }
+        let normalized = quest_api::normalize_token_input(&token);
+        if normalized.is_empty() {
+            return;
+        }
+        let prev = self.discord_token.as_deref();
+        if self.token_input.trim().is_empty() || prev == Some(self.token_input.trim()) {
+            self.token_input = normalized.clone();
+        }
+        self.apply_token(Some(normalized));
+    }
 }

@@ -95,14 +95,88 @@ pub fn load_cached_icon_meta() -> HashMap<String, AppIconMeta> {
         .unwrap_or_default()
 }
 
+pub fn custom_games_path() -> PathBuf {
+    app_dir().join("custom_games.json")
+}
+
+pub fn load_custom_games() -> Vec<DbGame> {
+    std::fs::read_to_string(custom_games_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_custom_games(games: &[DbGame]) -> Result<(), String> {
+    let path = custom_games_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(games)
+        .map_err(|e| format!("Ошибка сериализации custom_games.json: {}", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("Ошибка записи: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Ошибка сохранения: {}", e))?;
+    Ok(())
+}
+
 pub fn load_initial_games(embedded_raw: &str, cleaner: fn(&str, &str) -> String) -> Vec<DbGame> {
     let base: Vec<DbGame> = serde_json::from_str(embedded_raw).unwrap_or_default();
     let cached: Vec<DbGame> = std::fs::read_to_string(games_cache_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let (merged, _) = merge_games(base, cached, cleaner);
+    let custom = load_custom_games();
+    let (with_custom, _) = merge_games(custom, base, cleaner);
+    let (merged, _) = merge_games(with_custom, cached, cleaner);
     merged
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublicAppRpcInfo {
+    pub name: Option<String>,
+    pub icon_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PublicAppRpcPayload {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+}
+
+/// Запрашивает публичные метаданные игры (название и icon hash) без токена по App ID.
+pub fn spawn_public_app_lookup(
+    app_id: String,
+    ctx: egui::Context,
+) -> Receiver<Result<PublicAppRpcInfo, String>> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let clean_id = app_id.trim().to_string();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            let _ = tx.send(Err("Некорректный App ID (ожидаются цифры)".to_string()));
+            ctx.request_repaint();
+            return;
+        }
+        let url = format!("https://discord.com/api/v10/applications/{}/rpc", clean_id);
+        let res = match ureq::get(&url)
+            .set("User-Agent", "DiscordGameActivityManager")
+            .timeout(Duration::from_secs(8))
+            .call()
+        {
+            Ok(r) => match r.into_json::<PublicAppRpcPayload>() {
+                Ok(p) => Ok(PublicAppRpcInfo {
+                    name: non_empty_opt(p.name),
+                    icon_hash: non_empty_opt(p.icon),
+                }),
+                Err(e) => Err(format!("Ошибка разбора ответа Discord: {}", e)),
+            },
+            Err(e) => Err(format!("Приложение {} не найдено: {}", clean_id, e)),
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 /// Объединяет базовую и удалённую базы игр: сохраняет ручные записи, дозаполняет пустые .exe и добавляет новинки.
@@ -346,5 +420,23 @@ mod tests {
         assert_eq!(m.cover_image_hash.as_deref(), Some("cov456"));
         assert_eq!(m.steam_id.as_deref(), Some("440"));
         assert!(!meta.contains_key("1002"));
+    }
+
+    #[test]
+    fn custom_games_take_precedence_in_merge() {
+        let custom = vec![DbGame {
+            name: "Custom Quest Game".to_string(),
+            exe: "custom_quest.exe".to_string(),
+            id: "777888".to_string(),
+        }];
+        let remote = vec![DbGame {
+            name: "Custom Quest Game".to_string(),
+            exe: "".to_string(),
+            id: "777888".to_string(),
+        }];
+        let (merged, added) = merge_games(custom, remote, identity_clean);
+        assert_eq!(added, 0);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].exe, "custom_quest.exe");
     }
 }

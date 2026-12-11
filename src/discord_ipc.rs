@@ -1,9 +1,51 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::json;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IpcStatus {
+    pub connected: bool,
+    pub pipe_index: Option<u8>,
+    pub available_pipes: Vec<u8>,
+}
+
+/// Сканирует активные именованные каналы `\\.\pipe\discord-ipc-*` без открытия соединения.
+pub fn scan_available_ipc_pipes() -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        let mut pipes = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(idx) = parse_ipc_pipe_name(name) {
+                        pipes.push(idx);
+                    }
+                }
+            }
+        }
+        pipes.sort_unstable();
+        pipes.dedup();
+        pipes
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn parse_ipc_pipe_name(name: &str) -> Option<u8> {
+    let suffix = name.strip_prefix("discord-ipc-")?;
+    let idx: u8 = suffix.parse().ok()?;
+    if idx < 10 {
+        Some(idx)
+    } else {
+        None
+    }
+}
 
 enum IpcCommand {
     SetActivity {
@@ -27,20 +69,25 @@ enum IpcCommand {
 #[derive(Clone)]
 pub struct DiscordIpc {
     tx: Sender<IpcCommand>,
+    status: Arc<Mutex<IpcStatus>>,
 }
 
 struct IpcWorker {
     pipe: Option<File>,
     current_app_id: Option<String>,
+    status: Arc<Mutex<IpcStatus>>,
 }
 
 impl DiscordIpc {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<IpcCommand>();
+        let status = Arc::new(Mutex::new(IpcStatus::default()));
+        let worker_status = Arc::clone(&status);
         thread::spawn(move || {
             let mut worker = IpcWorker {
                 pipe: None,
                 current_app_id: None,
+                status: worker_status,
             };
             while let Ok(mut cmd) = rx.recv() {
                 // Схлопываем очередь до последней актуальной команды, но сохраняем ClearAndAck
@@ -72,7 +119,17 @@ impl DiscordIpc {
                 }
             }
         });
-        Self { tx }
+        Self { tx, status }
+    }
+
+    pub fn status(&self) -> IpcStatus {
+        let mut snapshot = self
+            .status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        snapshot.available_pipes = scan_available_ipc_pipes();
+        snapshot
     }
 
     pub fn set_activity(&mut self, app_id: &str, details: &str, state: &str, pid: Option<u32>) {
@@ -138,6 +195,10 @@ impl IpcWorker {
                         let _ = pipe.read_exact(&mut buf);
                         self.pipe = Some(pipe);
                         self.current_app_id = Some(app_id.to_string());
+                        if let Ok(mut st) = self.status.lock() {
+                            st.connected = true;
+                            st.pipe_index = Some(i as u8);
+                        }
                         return true;
                     }
                 }
@@ -237,6 +298,23 @@ impl IpcWorker {
     fn disconnect(&mut self) {
         self.pipe = None;
         self.current_app_id = None;
+        if let Ok(mut st) = self.status.lock() {
+            st.connected = false;
+            st.pipe_index = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_ipc_pipe_names() {
+        assert_eq!(parse_ipc_pipe_name("discord-ipc-0"), Some(0));
+        assert_eq!(parse_ipc_pipe_name("discord-ipc-9"), Some(9));
+        assert_eq!(parse_ipc_pipe_name("discord-ipc-10"), None);
+        assert_eq!(parse_ipc_pipe_name("other-pipe"), None);
     }
 }
 

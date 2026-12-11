@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use crate::{
-    anti_pause, game_matches_query, get_i18n, quest_api::QuestTaskKind, theme, updater::UpdateStatus,
-    AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, QuestFilter, UiScale,
+    anti_pause, game_matches_query, get_i18n, quest_api::{self, QuestTaskKind}, theme, updater::UpdateStatus,
+    AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, OperatingMode, QuestFilter, UiScale,
 };
 
 impl GameFarmerApp {
@@ -11,6 +11,15 @@ impl GameFarmerApp {
     pub(crate) fn render_artcraft_ui(&mut self, ctx: &egui::Context) {
         self.icon_cache.poll(ctx);
         theme::handle_frameless_resize(ctx);
+
+        if !self.operating_mode.quests_tab_visible() {
+            if self.app_mode == AppMode::Quests {
+                self.app_mode = AppMode::SingleGame;
+            }
+            if self.prev_mode == AppMode::Quests {
+                self.prev_mode = AppMode::SingleGame;
+            }
+        }
 
         ctx.set_pixels_per_point(self.ui_scale.factor());
         let t = get_i18n(self.language);
@@ -24,9 +33,15 @@ impl GameFarmerApp {
         if ctrl_f {
             self.app_mode = AppMode::SingleGame;
             self.focus_search_requested = true;
-        } else if esc_pressed && self.app_mode == AppMode::SingleGame && !self.search_query.is_empty() {
-            self.search_query.clear();
-            self.last_search_query.clear();
+        } else if esc_pressed {
+            if self.show_add_game_modal {
+                self.show_add_game_modal = false;
+            } else if self.show_onboarding_modal && self.onboarding_completed {
+                self.show_onboarding_modal = false;
+            } else if self.app_mode == AppMode::SingleGame && !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.last_search_query.clear();
+            }
         }
 
         self.render_titlebar(ctx, &t);
@@ -64,6 +79,16 @@ impl GameFarmerApp {
                 AppMode::Settings => self.render_settings_tab(ui, &t),
             }
         });
+
+        if self.show_add_game_modal {
+            self.render_add_game_modal(ctx, &t);
+        }
+        if self.show_onboarding_modal {
+            self.render_onboarding_modal(ctx, &t);
+        }
+        if self.show_phoenix_token_modal {
+            self.render_phoenix_token_modal(ctx, &t);
+        }
 
         // Чёткая 1px рамка по периметру безрамочного окна
         ctx.layer_painter(egui::LayerId::new(
@@ -111,6 +136,19 @@ impl GameFarmerApp {
                                 .strong()
                                 .color(theme::ACTIVE_GREEN_TEXT),
                         );
+                    }
+
+                    let runtime_badge = match self.discord_client_status.running_kind {
+                        Some(anti_pause::DiscordClientRuntime::Phoenix) => {
+                            Some(("PHOENIX".to_string(), theme::BANNER_BLUE_BG, theme::BANNER_BLUE_BORDER, theme::TEXT_PRIMARY))
+                        }
+                        Some(anti_pause::DiscordClientRuntime::Electron) => {
+                            Some(("OLD DISCORD".to_string(), theme::BG_INPUT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY))
+                        }
+                        None => None,
+                    };
+                    if let Some((badge_text, bg, border, fg)) = runtime_badge {
+                        theme::draw_badge(ui, &badge_text, bg, border, fg);
                     }
 
                     // Правая часть: Шестерёнка настроек | — □ ✕
@@ -572,18 +610,24 @@ impl GameFarmerApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
 
-                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] [КВЕСТЫ (N)]
+                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] ([КВЕСТЫ (N)])
                 let pending_quests = self.quests_list.iter().filter(|q| !q.completed).count();
                 let quests_label = if pending_quests > 0 {
                     format!("{} ({})", t.tab_quests_upper, pending_quests)
                 } else {
                     t.tab_quests_upper.to_string()
                 };
-                let tab_items: [(AppMode, &str, f32); 3] = [
+                let mut tab_items: Vec<(AppMode, &str, f32)> = vec![
                     (AppMode::SingleGame, t.tab_catalog_upper, 66.0),
                     (AppMode::RandomBatch, t.tab_autofarm_upper, 70.0),
-                    (AppMode::Quests, &quests_label, if pending_quests > 0 { 80.0 } else { 66.0 }),
                 ];
+                if self.operating_mode.quests_tab_visible() {
+                    tab_items.push((
+                        AppMode::Quests,
+                        &quests_label,
+                        if pending_quests > 0 { 80.0 } else { 66.0 },
+                    ));
+                }
                 let tabs_total_w: f32 = tab_items.iter().map(|(_, _, w)| *w).sum::<f32>() + 10.0;
 
                 ui.horizontal(|ui| {
@@ -602,7 +646,11 @@ impl GameFarmerApp {
 
                         if ui.add_sized(Vec2::new(btn_w, 28.0), btn).clicked() {
                             self.app_mode = mode;
-                            if mode == AppMode::Quests && self.quests_list.is_empty() && !self.quests_loading {
+                            if mode == AppMode::Quests
+                                && self.operating_mode.allow_api()
+                                && self.quests_list.is_empty()
+                                && !self.quests_loading
+                            {
                                 self.start_quests_sync(ui.ctx().clone());
                             }
                         }
@@ -619,8 +667,20 @@ impl GameFarmerApp {
                     self.icon_cache.clear_negative_cache();
                     self.detected_pc_processes = crate::get_running_process_names();
                     self.start_detectable_sync(ui.ctx().clone());
-                    self.start_quests_sync(ui.ctx().clone());
+                    if self.operating_mode.allow_api() {
+                        self.start_quests_sync(ui.ctx().clone());
+                    }
                     self.last_search_query.clear();
+                }
+
+                // Кнопка [+ ИГРА] для ручного добавления своей игры
+                let add_btn = theme::outline_button(t.add_game_btn_short, theme::TEXT_PRIMARY);
+                if ui
+                    .add_sized(Vec2::new(64.0, 28.0), add_btn)
+                    .on_hover_text(t.add_game_tooltip)
+                    .clicked()
+                {
+                    self.open_add_game_modal();
                 }
 
                 if self.app_mode == AppMode::SingleGame {
@@ -678,7 +738,7 @@ impl GameFarmerApp {
                     }
 
                     // Правая часть: Сортировка + Поиск + Вид
-                    let left_used = tabs_total_w + 5.0 + 26.0 + 5.0 + 42.0 + 5.0 + 58.0 + 5.0 + 76.0;
+                    let left_used = tabs_total_w + 5.0 + 26.0 + 5.0 + 64.0 + 5.0 + 42.0 + 5.0 + 58.0 + 5.0 + 76.0;
                     let combo_w = 104.0;
                     let view_w = 56.0;
                     let right_fixed = combo_w + view_w + 40.0;
@@ -805,6 +865,9 @@ impl GameFarmerApp {
                             return false;
                         }
                         if clean_query.is_empty() {
+                            return true;
+                        }
+                        if !g.id.is_empty() && g.id == clean_query {
                             return true;
                         }
                         game_matches_query(&g.name, &g.exe, &clean_query)
@@ -1238,7 +1301,15 @@ impl GameFarmerApp {
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.discord_token.is_some() {
+                            if !self.operating_mode.allow_api() {
+                                theme::draw_badge(
+                                    ui,
+                                    t.quests_safe_badge,
+                                    theme::BG_INPUT,
+                                    theme::ACTIVE_GREEN_BORDER,
+                                    theme::ACTIVE_GREEN_TEXT,
+                                );
+                            } else if self.discord_token.is_some() {
                                 theme::draw_badge(
                                     ui,
                                     t.quests_token_ok,
@@ -1260,10 +1331,92 @@ impl GameFarmerApp {
 
                     draw_h_divider(ui);
 
-                    if self.quests_loading {
+                    if !self.operating_mode.allow_api() {
+                        ui.label(
+                            RichText::new(t.quests_safe_intro)
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(10.0);
+
+                        let step_frame = egui::Frame::none()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 12.0));
+                        step_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t.onboarding_how_title)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            for step in [t.onboarding_step1, t.onboarding_step2, t.onboarding_step3] {
+                                ui.label(RichText::new(step).size(12.0).color(theme::TEXT_PRIMARY));
+                                ui.add_space(3.0);
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            if ui
+                                .add_sized(
+                                    Vec2::new(220.0, 32.0),
+                                    theme::white_primary_button(t.quests_open_discord_btn),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab("discord://-/quests"));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(180.0, 32.0),
+                                    theme::outline_button(t.quests_open_web_btn, theme::TEXT_PRIMARY),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://discord.com/quest-home"));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(210.0, 32.0),
+                                    theme::outline_button(t.quests_pick_game_btn, theme::TEXT_PRIMARY),
+                                )
+                                .clicked()
+                            {
+                                self.app_mode = AppMode::SingleGame;
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(200.0, 32.0),
+                                    theme::outline_button(t.quests_add_game_btn, theme::TEXT_PRIMARY),
+                                )
+                                .clicked()
+                            {
+                                self.open_add_game_modal();
+                            }
+                        });
+                    } else if self.quests_loading {
                         ui.label(RichText::new(t.quests_loading).size(12.0).color(theme::TEXT_SECONDARY));
                     } else if self.discord_token.is_none() {
-                        ui.label(RichText::new(t.quests_token_hint).size(12.0).color(theme::BADGE_AMBER_TEXT));
+                        if self.operating_mode == OperatingMode::PhoenixAdvanced {
+                            ui.label(RichText::new(t.quests_phoenix_token_hint).size(12.0).color(theme::BADGE_AMBER_TEXT));
+                            ui.add_space(6.0);
+                            if ui
+                                .add_sized(
+                                    Vec2::new(240.0, 30.0),
+                                    theme::white_primary_button(t.phoenix_modal_title),
+                                )
+                                .clicked()
+                            {
+                                self.token_status = None;
+                                self.show_phoenix_token_modal = true;
+                            }
+                        } else {
+                            ui.label(RichText::new(t.quests_token_hint).size(12.0).color(theme::BADGE_AMBER_TEXT));
+                        }
                     } else if let Some(ref err) = self.quests_error {
                         ui.label(
                             RichText::new(format!("{} {}", t.error_prefix, err))
@@ -1707,65 +1860,260 @@ impl GameFarmerApp {
 
                     draw_h_divider(ui);
 
-                    // 4. Анти-пауза видео Discord
-                    ui.label(RichText::new(t.antipause_title).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if self.anti_pause_active {
-                            let off_btn = theme::gray_stop_button(t.antipause_disable);
-                            if ui.add_sized(Vec2::new(220.0, 28.0), off_btn).clicked() {
-                                match anti_pause::uninstall_anti_pause() {
-                                    Ok(_) => {
-                                        self.anti_pause_active = false;
-                                        self.add_log(t.log_antipause_off);
-                                    }
-                                    Err(e) => self.add_log(&format!("Ошибка отключения анти-паузы: {}", e)),
-                                }
+                    // 4. Режим работы и памятка
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t.settings_mode_title).size(10.0).strong().color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(220.0, 26.0),
+                                    theme::outline_button(t.settings_reopen_onboarding, theme::TEXT_PRIMARY),
+                                )
+                                .clicked()
+                            {
+                                self.show_onboarding_modal = true;
                             }
-                        } else if ui
-                            .add_sized(Vec2::new(220.0, 28.0), theme::white_primary_button(t.antipause_enable))
-                            .clicked()
-                        {
-                            match anti_pause::install_anti_pause() {
-                                Ok(_) => {
-                                    self.anti_pause_active = true;
-                                    self.add_log(t.log_antipause_on);
-                                }
-                                Err(e) => self.add_log(&format!("Ошибка включения анти-паузы: {}", e)),
-                            }
-                        }
-
-                        if ui
-                            .add_sized(Vec2::new(175.0, 28.0), theme::outline_button(t.antipause_restart_discord, theme::TEXT_PRIMARY))
-                            .on_hover_text(t.antipause_restart_tooltip)
-                            .clicked()
-                        {
-                            match anti_pause::restart_discord() {
-                                Ok(_) => self.add_log(t.log_discord_restarted),
-                                Err(e) => self.add_log(&format!("{} {}", t.error_prefix, e)),
-                            }
-                        }
-
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(110.0, 28.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if self.anti_pause_active {
-                                    theme::draw_badge(ui, t.badge_active_upper, theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
-                                } else {
-                                    theme::draw_badge(ui, t.badge_disabled_upper, theme::BG_INPUT, theme::BORDER_STRONG, theme::TEXT_MUTED);
-                                }
-                            },
-                        );
+                        });
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(t.antipause_desc)
-                            .size(10.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    ui.add_space(6.0);
+                    for (mode, title, desc) in [
+                        (OperatingMode::ClassicElectron, t.mode_classic_title, t.mode_classic_desc),
+                        (OperatingMode::PhoenixNoQuests, t.mode_phoenix_safe_title, t.mode_phoenix_safe_desc),
+                        (OperatingMode::PhoenixAdvanced, t.mode_phoenix_adv_title, t.mode_phoenix_adv_desc),
+                    ] {
+                        let card_id = ui.make_persistent_id(("settings_mode_card", mode as u8));
+                        if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc) {
+                            if mode == OperatingMode::PhoenixAdvanced {
+                                self.token_status = None;
+                                self.phoenix_verified_ready = false;
+                                self.show_phoenix_token_modal = true;
+                            } else {
+                                self.set_operating_mode(mode, ui.ctx());
+                            }
+                        }
+                        ui.add_space(5.0);
+                    }
 
                     draw_h_divider(ui);
+
+                    // 5. Токен Discord (скрыт в безопасном режиме без вкладки «Квесты»)
+                    if self.operating_mode.allow_api() {
+                        ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.settings_token_title)
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if self.discord_token.is_some() {
+                            theme::draw_badge(
+                                ui,
+                                t.token_saved_badge,
+                                theme::BG_INPUT,
+                                theme::ACTIVE_GREEN_BORDER,
+                                theme::ACTIVE_GREEN_TEXT,
+                            );
+                        } else {
+                            theme::draw_badge(
+                                ui,
+                                t.token_missing_badge,
+                                theme::BG_INPUT,
+                                theme::BORDER_STRONG,
+                                theme::TEXT_MUTED,
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let token_busy = self.token_action_rx.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(340.0, 28.0),
+                                egui::TextEdit::singleline(&mut self.token_input)
+                                    .password(!self.token_revealed)
+                                    .font(egui::TextStyle::Monospace)
+                                    .vertical_align(egui::Align::Center)
+                                    .hint_text(t.token_input_hint),
+                            )
+                            .changed()
+                        {
+                            self.token_input.retain(|c| c != '"' && c != '\'');
+                        }
+
+                        let toggle_lbl = if self.token_revealed {
+                            t.token_hide_btn
+                        } else {
+                            t.token_show_btn
+                        };
+                        if ui
+                            .add(
+                                theme::outline_button(toggle_lbl, theme::TEXT_PRIMARY)
+                                    .min_size(Vec2::new(115.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.token_revealed = !self.token_revealed;
+                        }
+
+                        let apply_lbl = if token_busy {
+                            t.token_checking_btn
+                        } else {
+                            t.token_apply_btn
+                        };
+                        if ui
+                            .add_enabled(
+                                !token_busy,
+                                theme::white_primary_button(apply_lbl).min_size(Vec2::new(120.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            let trimmed = quest_api::normalize_token_input(&self.token_input);
+                            if trimmed.is_empty() {
+                                self.apply_token(None);
+                                self.token_input.clear();
+                                self.token_status = Some((true, t.token_cleared_msg.to_string()));
+                                self.add_log(t.token_cleared_msg);
+                            } else {
+                                self.token_status = None;
+                                self.token_action_rx = Some(quest_api::spawn_verify_token(
+                                    trimmed,
+                                    ui.ctx().clone(),
+                                ));
+                            }
+                        }
+
+                        if quest_api::ENABLE_ELECTRON_TOKEN_EXTRACT
+                            && self.operating_mode.allow_local_token_extract()
+                            && ui
+                                .add_enabled(
+                                    !token_busy,
+                                    theme::outline_button(t.token_autodetect_btn, theme::TEXT_PRIMARY)
+                                        .min_size(Vec2::new(145.0, 28.0)),
+                                )
+                                .clicked()
+                        {
+                            self.token_status = None;
+                            self.token_action_rx =
+                                Some(quest_api::spawn_auto_detect_token(ui.ctx().clone()));
+                        }
+                    });
+                    if token_busy {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t.token_checking_status)
+                                .size(11.0)
+                                .color(theme::BADGE_AMBER_TEXT),
+                        );
+                    } else if let Some((ok, status_msg)) = &self.token_status {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(status_msg)
+                                .size(11.0)
+                                .color(if *ok {
+                                    theme::ACTIVE_GREEN_TEXT
+                                } else {
+                                    theme::STOP_RED_BORDER
+                                }),
+                        );
+                    }
+                    ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t.token_storage_hint)
+                                .size(10.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+
+                        draw_h_divider(ui);
+                    }
+
+                    // 6. Анти-пауза видео Discord и статус клиента (скрывается при активном Phoenix)
+                    let anti_pause_supported = self.discord_client_status.anti_pause_supported();
+                    let phoenix_running = self.discord_client_status.running_kind
+                        == Some(anti_pause::DiscordClientRuntime::Phoenix)
+                        || (self.discord_client_status.has_phoenix && !self.discord_client_status.has_electron);
+
+                    if !(phoenix_running && !anti_pause_supported) {
+                        let client_label = self
+                            .discord_client_status
+                            .format_summary(t.discord_client_not_found);
+
+                        ui.label(RichText::new(t.antipause_title).size(10.0).strong().color(theme::TEXT_MUTED));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{} {}", t.discord_client_label, client_label))
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !anti_pause_supported {
+                                let disabled_btn = theme::gray_stop_button(t.antipause_enable);
+                                ui.add_enabled(false, disabled_btn.min_size(Vec2::new(220.0, 28.0)));
+                            } else if self.anti_pause_active {
+                                let off_btn = theme::gray_stop_button(t.antipause_disable);
+                                if ui.add_sized(Vec2::new(220.0, 28.0), off_btn).clicked() {
+                                    match anti_pause::uninstall_anti_pause() {
+                                        Ok(_) => {
+                                            self.anti_pause_active = false;
+                                            self.add_log(t.log_antipause_off);
+                                        }
+                                        Err(e) => self.add_log(&format!("Ошибка отключения анти-паузы: {}", e)),
+                                    }
+                                }
+                            } else if ui
+                                .add_sized(Vec2::new(220.0, 28.0), theme::white_primary_button(t.antipause_enable))
+                                .clicked()
+                            {
+                                match anti_pause::install_anti_pause() {
+                                    Ok(_) => {
+                                        self.anti_pause_active = true;
+                                        self.add_log(t.log_antipause_on);
+                                    }
+                                    Err(e) => self.add_log(&format!("Ошибка включения анти-паузы: {}", e)),
+                                }
+                            }
+
+                            if ui
+                                .add_sized(Vec2::new(175.0, 28.0), theme::outline_button(t.antipause_restart_discord, theme::TEXT_PRIMARY))
+                                .on_hover_text(t.antipause_restart_tooltip)
+                                .clicked()
+                            {
+                                match anti_pause::restart_discord() {
+                                    Ok(_) => {
+                                        self.add_log(t.log_discord_restarted);
+                                        self.discord_client_status = anti_pause::detect_discord_client_status();
+                                        self.ipc_status = self.discord_ipc.status();
+                                        self.last_discord_status_refresh = std::time::Instant::now();
+                                    }
+                                    Err(e) => self.add_log(&format!("{} {}", t.error_prefix, e)),
+                                }
+                            }
+
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(130.0, 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if !anti_pause_supported {
+                                        theme::draw_badge(ui, t.badge_electron_only_upper, theme::BADGE_AMBER_BG, theme::BADGE_AMBER_BORDER, theme::BADGE_AMBER_TEXT);
+                                    } else if self.anti_pause_active {
+                                        theme::draw_badge(ui, t.badge_active_upper, theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
+                                    } else {
+                                        theme::draw_badge(ui, t.badge_disabled_upper, theme::BG_INPUT, theme::BORDER_STRONG, theme::TEXT_MUTED);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t.antipause_desc)
+                                .size(10.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+
+                        draw_h_divider(ui);
+                    }
 
                     // 5. Обновления
                     ui.label(RichText::new(t.settings_updates.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
@@ -1797,6 +2145,752 @@ impl GameFarmerApp {
                     });
                 });
             });
+    }
+
+    fn render_onboarding_modal(&mut self, ctx: &egui::Context, t: &I18n) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("onboarding_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_response(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+                );
+            });
+
+        egui::Window::new("onboarding_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(680.0, 560.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .rounding(Rounding::same(2.0))
+                    .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(t.onboarding_title)
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(t.onboarding_subtitle)
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                draw_h_divider(ui);
+
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let guide_frame = egui::Frame::none()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+                        guide_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t.onboarding_how_title)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            for step in [t.onboarding_step1, t.onboarding_step2, t.onboarding_step3] {
+                                ui.label(RichText::new(step).size(11.5).color(theme::TEXT_PRIMARY));
+                                ui.add_space(2.0);
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(t.onboarding_mode_title)
+                                .size(10.0)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+
+                        for (mode, title, desc) in [
+                            (OperatingMode::ClassicElectron, t.mode_classic_title, t.mode_classic_desc),
+                            (OperatingMode::PhoenixNoQuests, t.mode_phoenix_safe_title, t.mode_phoenix_safe_desc),
+                            (OperatingMode::PhoenixAdvanced, t.mode_phoenix_adv_title, t.mode_phoenix_adv_desc),
+                        ] {
+                            let card_id = ui.make_persistent_id(("onboarding_mode_card", mode as u8));
+                            if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc) {
+                                if mode == OperatingMode::PhoenixAdvanced {
+                                    self.token_status = None;
+                                    self.phoenix_verified_ready = false;
+                                    self.show_phoenix_token_modal = true;
+                                } else {
+                                    self.set_operating_mode(mode, ctx);
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = Vec2::new(12.0, 0.0);
+                    if ui
+                        .add(
+                            theme::white_primary_button(t.onboarding_continue_btn)
+                                .min_size(Vec2::new(180.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.onboarding_completed = true;
+                        self.show_onboarding_modal = false;
+                        if self.operating_mode.allow_api() && self.quests_list.is_empty() && !self.quests_loading {
+                            self.start_quests_sync(ctx.clone());
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_phoenix_token_modal(&mut self, ctx: &egui::Context, t: &I18n) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("phoenix_token_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_response(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                );
+            });
+
+        let mut close_modal = false;
+        let token_busy = self.token_action_rx.is_some();
+        let screen_size = ctx.screen_rect().size();
+        let modal_w = (screen_size.x - 40.0).clamp(520.0, 740.0);
+        let modal_h = (screen_size.y - 36.0).clamp(430.0, 700.0);
+        let slide_titles = [
+            t.phoenix_guide_slide1,
+            t.phoenix_guide_slide2,
+            t.phoenix_guide_slide3,
+            t.phoenix_guide_slide4,
+        ];
+        let cur_idx = self.phoenix_guide_step.min(3);
+        let _ = self.ensure_phoenix_guide_texture(ctx, cur_idx);
+
+        egui::Window::new("phoenix_token_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(modal_w, modal_h))
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .rounding(Rounding::same(2.0))
+                    .inner_margin(egui::Margin::symmetric(22.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t.phoenix_modal_title)
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = Vec2::ZERO;
+                        if ui
+                            .add_enabled(
+                                !token_busy,
+                                theme::outline_button("✕", theme::TEXT_PRIMARY).min_size(Vec2::new(28.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+                draw_h_divider(ui);
+
+                let scroll_h = (modal_h - 175.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let steps_frame = egui::Frame::none()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+                        steps_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t.phoenix_modal_steps_title)
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+                                    if ui
+                                        .add(
+                                            theme::outline_button(t.phoenix_modal_open_browser_btn, theme::TEXT_PRIMARY)
+                                                .min_size(Vec2::new(190.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ctx.open_url(egui::OpenUrl::new_tab("https://discord.com/app"));
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            for step in [
+                                t.phoenix_modal_step1,
+                                t.phoenix_modal_step2,
+                                t.phoenix_modal_step3,
+                                t.phoenix_modal_step4,
+                                t.phoenix_modal_step5,
+                            ] {
+                                ui.label(RichText::new(step).size(11.5).color(theme::TEXT_PRIMARY));
+                                ui.add_space(2.0);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Карусель скриншотов с выровненными кнопками ← / 1..4 / → и зумом по клику
+                        let gallery_frame = egui::Frame::none()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+                        gallery_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(slide_titles[cur_idx])
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().button_padding = Vec2::ZERO;
+                                    let btn_sz = Vec2::new(26.0, 24.0);
+                                    if ui
+                                        .add(theme::outline_button("→", theme::TEXT_PRIMARY).min_size(btn_sz))
+                                        .clicked()
+                                    {
+                                        self.phoenix_guide_step = (cur_idx + 1) % 4;
+                                    }
+                                    for i in (0..4).rev() {
+                                        let is_cur = i == cur_idx;
+                                        let lbl = (i + 1).to_string();
+                                        let btn = if is_cur {
+                                            theme::white_primary_button(&lbl)
+                                        } else {
+                                            theme::outline_button(&lbl, theme::TEXT_SECONDARY)
+                                        };
+                                        if ui.add(btn.min_size(btn_sz)).clicked() {
+                                            self.phoenix_guide_step = i;
+                                        }
+                                    }
+                                    if ui
+                                        .add(theme::outline_button("←", theme::TEXT_PRIMARY).min_size(btn_sz))
+                                        .clicked()
+                                    {
+                                        self.phoenix_guide_step = (cur_idx + 3) % 4;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            if let Some(tex) = self.phoenix_guide_textures[cur_idx].as_ref() {
+                                let tex_size = tex.size_vec2();
+                                let max_w = ui.available_width().min(660.0);
+                                let max_h = 195.0;
+                                let scale = (max_w / tex_size.x.max(1.0))
+                                    .min(max_h / tex_size.y.max(1.0))
+                                    .min(1.0);
+                                let draw_size = tex_size * scale;
+                                ui.vertical_centered(|ui| {
+                                    let img_resp = ui
+                                        .add(
+                                            egui::Image::new((tex.id(), draw_size))
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(t.phoenix_guide_zoom_hint);
+                                    if img_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if img_resp.clicked() {
+                                        self.phoenix_guide_zoomed = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        let risks_frame = egui::Frame::none()
+                            .fill(theme::BADGE_AMBER_BG)
+                            .stroke(Stroke::new(1.0_f32, theme::BADGE_AMBER_BORDER))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+                        risks_frame.show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t.phoenix_modal_risks_title)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme::BADGE_AMBER_TEXT),
+                            );
+                            ui.add_space(4.0);
+                            for risk in [
+                                t.phoenix_modal_risk1,
+                                t.phoenix_modal_risk2,
+                                t.phoenix_modal_risk3,
+                            ] {
+                                ui.label(RichText::new(risk).size(11.0).color(theme::TEXT_PRIMARY));
+                                ui.add_space(2.0);
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(t.phoenix_modal_token_lbl)
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+                    let input_w = (ui.available_width() - 124.0).max(200.0);
+                    let edit_resp = ui.add_sized(
+                        Vec2::new(input_w, 28.0),
+                        egui::TextEdit::singleline(&mut self.token_input)
+                            .password(!self.token_revealed)
+                            .font(egui::TextStyle::Monospace)
+                            .vertical_align(egui::Align::Center)
+                            .hint_text(t.token_input_hint),
+                    );
+                    if edit_resp.changed() {
+                        self.token_input.retain(|c| c != '"' && c != '\'');
+                        self.phoenix_verified_ready = false;
+                    }
+                    let toggle_lbl = if self.token_revealed {
+                        t.token_hide_btn
+                    } else {
+                        t.token_show_btn
+                    };
+                    if ui
+                        .add(
+                            theme::outline_button(toggle_lbl, theme::TEXT_PRIMARY)
+                                .min_size(Vec2::new(116.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.token_revealed = !self.token_revealed;
+                    }
+                });
+
+                ui.add_space(4.0);
+                if token_busy {
+                    ui.label(
+                        RichText::new(t.token_checking_status)
+                            .size(11.0)
+                            .color(theme::BADGE_AMBER_TEXT),
+                    );
+                } else if let Some((ok, status_msg)) = &self.token_status {
+                    ui.label(
+                        RichText::new(status_msg)
+                            .size(11.0)
+                            .strong()
+                            .color(if *ok {
+                                theme::ACTIVE_GREEN_TEXT
+                            } else {
+                                theme::STOP_RED_BORDER
+                            }),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().button_padding = Vec2::new(12.0, 0.0);
+
+                    if self.phoenix_verified_ready {
+                        if ui
+                            .add(
+                                theme::white_primary_button(t.phoenix_modal_done_btn)
+                                    .min_size(Vec2::new(150.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    } else {
+                        let trimmed = quest_api::normalize_token_input(&self.token_input);
+                        let verify_lbl = if token_busy {
+                            t.token_checking_btn
+                        } else {
+                            t.phoenix_modal_verify_enable_btn
+                        };
+                        if ui
+                            .add_enabled(
+                                !token_busy && !trimmed.is_empty(),
+                                theme::white_primary_button(verify_lbl).min_size(Vec2::new(190.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.token_status = None;
+                            self.phoenix_verified_ready = false;
+                            self.pending_phoenix_activate = true;
+                            self.token_action_rx = Some(quest_api::spawn_verify_token(
+                                trimmed,
+                                ctx.clone(),
+                            ));
+                        }
+
+                        if self.discord_token.is_some() {
+                            if ui
+                                .add_enabled(
+                                    !token_busy,
+                                    theme::outline_button(t.phoenix_modal_use_saved_btn, theme::ACTIVE_GREEN_TEXT)
+                                        .min_size(Vec2::new(195.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.pending_phoenix_activate = false;
+                                self.show_phoenix_token_modal = false;
+                                self.phoenix_guide_zoomed = false;
+                                self.set_operating_mode(OperatingMode::PhoenixAdvanced, ctx);
+                            }
+                        }
+
+                        if ui
+                            .add_enabled(
+                                !token_busy,
+                                theme::outline_button(t.phoenix_modal_cancel_btn, theme::TEXT_SECONDARY)
+                                    .min_size(Vec2::new(110.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    }
+                });
+            });
+
+        if self.phoenix_guide_zoomed {
+            let z_idx = self.phoenix_guide_step.min(3);
+            let _ = self.ensure_phoenix_guide_texture(ctx, z_idx);
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut close_zoom = esc;
+
+            egui::Area::new(egui::Id::new("phoenix_guide_zoom_backdrop"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let bg_resp = ui.allocate_response(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        screen,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 230),
+                    );
+                    if bg_resp.clicked() {
+                        close_zoom = true;
+                    }
+                });
+
+            egui::Window::new("phoenix_guide_zoom_modal")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                        .rounding(Rounding::same(2.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(slide_titles[z_idx])
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding = Vec2::ZERO;
+                            let z_sz = Vec2::new(28.0, 24.0);
+                            if ui
+                                .add(theme::outline_button("✕", theme::TEXT_PRIMARY).min_size(z_sz))
+                                .clicked()
+                            {
+                                close_zoom = true;
+                            }
+                            if ui
+                                .add(theme::outline_button("→", theme::TEXT_PRIMARY).min_size(z_sz))
+                                .clicked()
+                            {
+                                self.phoenix_guide_step = (z_idx + 1) % 4;
+                            }
+                            if ui
+                                .add(theme::outline_button("←", theme::TEXT_PRIMARY).min_size(z_sz))
+                                .clicked()
+                            {
+                                self.phoenix_guide_step = (z_idx + 3) % 4;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if let Some(tex) = self.phoenix_guide_textures[z_idx].as_ref() {
+                        let tex_size = tex.size_vec2();
+                        let max_w = (screen_size.x - 100.0).max(320.0);
+                        let max_h = (screen_size.y - 120.0).max(240.0);
+                        let scale = (max_w / tex_size.x.max(1.0))
+                            .min(max_h / tex_size.y.max(1.0))
+                            .min(1.5);
+                        let draw_size = tex_size * scale;
+                        ui.image((tex.id(), draw_size));
+                    }
+                });
+
+            if close_zoom {
+                self.phoenix_guide_zoomed = false;
+            }
+        }
+
+        if close_modal {
+            self.pending_phoenix_activate = false;
+            self.phoenix_verified_ready = false;
+            self.show_phoenix_token_modal = false;
+            self.phoenix_guide_zoomed = false;
+        }
+    }
+
+    fn render_add_game_modal(&mut self, ctx: &egui::Context, t: &I18n) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("add_game_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_response(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                );
+            });
+
+        let mut close_modal = false;
+        let mut game_to_delete: Option<(String, String)> = None;
+
+        egui::Window::new("add_game_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(560.0, 450.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .rounding(Rounding::same(2.0))
+                    .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t.add_game_title)
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+                draw_h_divider(ui);
+
+                ui.label(RichText::new(t.add_game_id_lbl).size(11.0).color(theme::TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.add_game_id)
+                            .hint_text("1445160676522856458")
+                            .desired_width(340.0),
+                    );
+                    let looking_up = self.add_game_lookup_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            !looking_up && !self.add_game_id.trim().is_empty(),
+                            theme::outline_button(t.add_game_lookup_btn, theme::TEXT_PRIMARY),
+                        )
+                        .clicked()
+                    {
+                        self.add_game_status = None;
+                        self.add_game_lookup_rx = Some(crate::db_sync::spawn_public_app_lookup(
+                            self.add_game_id.clone(),
+                            ctx.clone(),
+                        ));
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.label(RichText::new(t.add_game_name_lbl).size(11.0).color(theme::TEXT_SECONDARY));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_game_name)
+                        .hint_text("My Quest Game")
+                        .desired_width(510.0),
+                );
+                ui.add_space(6.0);
+
+                ui.label(RichText::new(t.add_game_exe_lbl).size(11.0).color(theme::TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.add_game_exe)
+                            .hint_text("game.exe")
+                            .desired_width(270.0),
+                    );
+                    egui::ComboBox::from_id_salt("add_game_proc_picker")
+                        .selected_text(
+                            RichText::new(t.add_game_pick_proc_lbl)
+                                .size(10.0)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .width(230.0)
+                        .height(220.0)
+                        .show_ui(ui, |ui| {
+                            for proc_name in &self.add_game_pc_processes {
+                                if ui.selectable_label(false, proc_name).clicked() {
+                                    self.add_game_exe = proc_name.clone();
+                                    if self.add_game_name.trim().is_empty() {
+                                        let stem = proc_name
+                                            .strip_suffix(".exe")
+                                            .unwrap_or(proc_name);
+                                        self.add_game_name = stem.to_string();
+                                    }
+                                }
+                            }
+                        });
+                });
+
+                if let Some((ok, ref msg)) = self.add_game_status {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.0)
+                            .color(if ok {
+                                theme::ACTIVE_GREEN_TEXT
+                            } else {
+                                theme::STOP_RED_BORDER
+                            }),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            Vec2::new(180.0, 30.0),
+                            theme::white_primary_button(t.add_game_save_btn),
+                        )
+                        .clicked()
+                    {
+                        match self.add_or_update_custom_game(
+                            self.add_game_name.clone(),
+                            self.add_game_exe.clone(),
+                            self.add_game_id.clone(),
+                        ) {
+                            Ok(()) => {
+                                self.search_query = self.add_game_name.trim().to_string();
+                                self.add_game_name.clear();
+                                self.add_game_exe.clear();
+                                self.add_game_id.clear();
+                                self.app_mode = AppMode::SingleGame;
+                                close_modal = true;
+                            }
+                            Err(e) => {
+                                self.add_game_status = Some((false, e));
+                            }
+                        }
+                    }
+
+                    if ui
+                        .add_sized(
+                            Vec2::new(110.0, 30.0),
+                            theme::outline_button(t.add_game_cancel_btn, theme::TEXT_SECONDARY),
+                        )
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+
+                if !self.custom_games.is_empty() {
+                    draw_h_divider(ui);
+                    ui.label(
+                        RichText::new(t.add_game_custom_list_title)
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("custom_games_list_scroll")
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for g in &self.custom_games {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} ({})", g.name, g.exe))
+                                            .size(11.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .add(theme::outline_button(
+                                                t.add_game_delete_btn,
+                                                theme::STOP_RED_BORDER,
+                                            ))
+                                            .clicked()
+                                        {
+                                            game_to_delete = Some((g.name.clone(), g.exe.clone()));
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+            });
+
+        if let Some((n, e)) = game_to_delete {
+            self.remove_custom_game(&n, &e);
+        }
+        if close_modal {
+            self.show_add_game_modal = false;
+        }
     }
 }
 
@@ -2407,4 +3501,74 @@ fn render_active_batch_card(
     );
 
     replace_clicked
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
+}
+
+fn render_mode_card(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    selected: bool,
+    title: &str,
+    desc: &str,
+) -> bool {
+    let prev_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let hover_t = ui.ctx().animate_bool_with_time(id, prev_hovered, 0.16);
+    let fill = lerp_color(theme::BG_INPUT, Color32::from_rgb(20, 24, 34), hover_t);
+    let border = if selected {
+        lerp_color(theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT, hover_t * 0.6)
+    } else {
+        lerp_color(theme::BORDER_SUBTLE, theme::BORDER_HOVER, hover_t)
+    };
+
+    let card_frame = egui::Frame::none()
+        .fill(fill)
+        .stroke(Stroke::new(
+            if selected || prev_hovered { 1.25_f32 } else { 1.0_f32 },
+            border,
+        ))
+        .rounding(Rounding::same(2.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0));
+
+    let mut radio_clicked = false;
+    let resp = card_frame
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.radio(selected, "").clicked() {
+                    radio_clicked = true;
+                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(desc)
+                            .size(10.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click());
+
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, hovered));
+
+    resp.clicked() || radio_clicked
 }

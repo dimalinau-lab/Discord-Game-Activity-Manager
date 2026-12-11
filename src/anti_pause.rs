@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const PATCH_MARKER: &str = "__discordAntiPauseInjected";
 
@@ -117,15 +117,257 @@ if (electron && electron.app) {
 module.exports = require('./core.asar');
 "#;
 
-pub fn find_discord_core_index_js() -> Option<PathBuf> {
-    let localappdata = std::env::var("LOCALAPPDATA").ok()?;
-    let discord_dir = PathBuf::from(localappdata).join("Discord");
+pub const DISCORD_CHANNELS: [&str; 4] = [
+    "Discord",
+    "DiscordCanary",
+    "DiscordPTB",
+    "DiscordDevelopment",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordClientRuntime {
+    Electron,
+    Phoenix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscordClientStatus {
+    pub running_kind: Option<DiscordClientRuntime>,
+    pub running_exe_path: Option<PathBuf>,
+    pub running_version: Option<String>,
+    pub running_channel: Option<String>,
+    pub has_electron: bool,
+    pub has_phoenix: bool,
+    pub phoenix_version: Option<String>,
+    pub channel_name: Option<String>,
+}
+
+impl DiscordClientStatus {
+    /// Анти-пауза через JS-инъекцию поддерживается только в классическом Electron-клиенте.
+    pub fn anti_pause_supported(&self) -> bool {
+        match self.running_kind {
+            Some(DiscordClientRuntime::Phoenix) => false,
+            Some(DiscordClientRuntime::Electron) => self.has_electron,
+            None => self.has_electron,
+        }
+    }
+
+    /// Человекочитаемое описание обнаруженного клиента Discord.
+    pub fn format_summary(&self, not_found_label: &str) -> String {
+        match (
+            self.running_kind,
+            self.has_electron,
+            self.phoenix_version.as_deref(),
+        ) {
+            (Some(DiscordClientRuntime::Phoenix), _, _) => "Phoenix".to_string(),
+            (Some(DiscordClientRuntime::Electron), _, Some(_)) => {
+                "Старый Discord (установлен и Phoenix)".to_string()
+            }
+            (Some(DiscordClientRuntime::Electron), _, None) => "Старый Discord".to_string(),
+            (None, true, Some(_)) => "Старый Discord + Phoenix".to_string(),
+            (None, true, None) => "Старый Discord".to_string(),
+            (None, false, Some(_)) => "Phoenix".to_string(),
+            (None, false, None) => not_found_label.to_string(),
+        }
+    }
+}
+
+pub fn classify_discord_exe_path(path: &Path) -> Option<DiscordClientRuntime> {
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.contains("\\phoenix-") || lower.contains("/phoenix-") {
+        return Some(DiscordClientRuntime::Phoenix);
+    }
+    if lower.contains("\\app-") || lower.contains("/app-") {
+        return Some(DiscordClientRuntime::Electron);
+    }
+    if let Some(parent) = path.parent() {
+        if parent.join("discord_media_core.dll").exists() && !parent.join("resources").exists() {
+            return Some(DiscordClientRuntime::Phoenix);
+        }
+        if parent.join("resources").exists() || parent.join("chrome_100_percent.pak").exists() {
+            return Some(DiscordClientRuntime::Electron);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn detect_running_discord_process() -> Option<(DiscordClientRuntime, PathBuf)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const TARGET_EXES: [&str; 4] = [
+        "discord.exe",
+        "discordcanary.exe",
+        "discordptb.exe",
+        "discorddevelopment.exe",
+    ];
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut fallback: Option<(DiscordClientRuntime, PathBuf)> = None;
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+
+                if TARGET_EXES.contains(&exe_name.as_str()) {
+                    let proc_handle =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    if proc_handle != 0 {
+                        let mut buf = [0u16; 1024];
+                        let mut size = buf.len() as u32;
+                        if QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size)
+                            != 0
+                            && size > 0
+                        {
+                            let path = PathBuf::from(String::from_utf16_lossy(
+                                &buf[..size as usize],
+                            ));
+                            if let Some(kind) = classify_discord_exe_path(&path) {
+                                CloseHandle(proc_handle);
+                                if kind == DiscordClientRuntime::Phoenix {
+                                    CloseHandle(snapshot);
+                                    return Some((kind, path));
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some((kind, path));
+                                }
+                            }
+                        }
+                        CloseHandle(proc_handle);
+                    }
+                }
+
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        fallback
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_running_discord_process() -> Option<(DiscordClientRuntime, PathBuf)> {
+    None
+}
+
+fn find_latest_phoenix_version(channel_dir: &Path) -> Option<(String, PathBuf)> {
+    let mut versions: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(channel_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Some(ver) = name.strip_prefix("phoenix-") {
+                versions.push((ver.to_string(), path));
+            }
+        }
+    }
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    versions.pop()
+}
+
+fn extract_running_meta(exe_path: &Path) -> (Option<String>, Option<String>) {
+    let mut version = None;
+    let mut channel = None;
+
+    if let Some(parent) = exe_path.parent() {
+        if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
+            if let Some(v) = dir_name.strip_prefix("phoenix-").or_else(|| dir_name.strip_prefix("app-")) {
+                version = Some(v.to_string());
+            }
+        }
+        let packaging_path = parent.join("discord-packaging.json");
+        if let Ok(raw) = fs::read_to_string(&packaging_path) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ch) = json.get("channel").and_then(|c| c.as_str()) {
+                    channel = Some(ch.to_string());
+                }
+            }
+        }
+    }
+    if channel.is_none() {
+        let lower = exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        channel = match lower.as_str() {
+            "discorddevelopment.exe" => Some("development".to_string()),
+            "discordcanary.exe" => Some("canary".to_string()),
+            "discordptb.exe" => Some("ptb".to_string()),
+            "discord.exe" => Some("stable".to_string()),
+            _ => None,
+        };
+    }
+
+    (version, channel)
+}
+
+pub fn detect_discord_client_status() -> DiscordClientStatus {
+    let mut status = DiscordClientStatus::default();
+    if let Some((kind, path)) = detect_running_discord_process() {
+        let (ver, ch) = extract_running_meta(&path);
+        status.running_kind = Some(kind);
+        status.running_version = ver;
+        status.running_channel = ch;
+        status.running_exe_path = Some(path);
+    }
+
+    if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(localappdata);
+        for channel in DISCORD_CHANNELS {
+            let channel_dir = base.join(channel);
+            if !channel_dir.exists() {
+                continue;
+            }
+            if status.channel_name.is_none() {
+                status.channel_name = Some(channel.to_string());
+            }
+            if !status.has_electron && find_core_index_in_channel(&channel_dir).is_some() {
+                status.has_electron = true;
+            }
+            if !status.has_phoenix {
+                if let Some((ver, _)) = find_latest_phoenix_version(&channel_dir) {
+                    status.has_phoenix = true;
+                    status.phoenix_version = Some(ver);
+                }
+            }
+        }
+    }
+
+    status
+}
+
+fn find_core_index_in_channel(discord_dir: &Path) -> Option<PathBuf> {
     if !discord_dir.exists() {
         return None;
     }
 
     let mut app_dirs = Vec::new();
-    if let Ok(entries) = fs::read_dir(&discord_dir) {
+    if let Ok(entries) = fs::read_dir(discord_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -157,6 +399,17 @@ pub fn find_discord_core_index_js() -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+pub fn find_discord_core_index_js() -> Option<PathBuf> {
+    let localappdata = std::env::var("LOCALAPPDATA").ok()?;
+    let base = PathBuf::from(localappdata);
+    for channel in DISCORD_CHANNELS {
+        if let Some(index_js) = find_core_index_in_channel(&base.join(channel)) {
+            return Some(index_js);
+        }
+    }
     None
 }
 
@@ -203,11 +456,18 @@ pub fn uninstall_anti_pause() -> Result<(), String> {
 pub fn restart_discord() -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::process::Command;
         use std::os::windows::process::CommandExt;
+        use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let targets = ["Discord.exe", "DiscordCanary.exe", "DiscordPTB.exe", "DiscordDevelopment.exe"];
+        let running_before = detect_running_discord_process();
+
+        let targets = [
+            "Discord.exe",
+            "DiscordCanary.exe",
+            "DiscordPTB.exe",
+            "DiscordDevelopment.exe",
+        ];
         for target in &targets {
             let _ = Command::new("taskkill")
                 .args(["/F", "/IM", target, "/T"])
@@ -217,22 +477,66 @@ pub fn restart_discord() -> Result<(), String> {
 
         std::thread::sleep(std::time::Duration::from_millis(600));
 
-        let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let launchers = [
-            (format!(r"{}\Discord\Update.exe", local_app_data), "Discord.exe"),
-            (format!(r"{}\DiscordCanary\Update.exe", local_app_data), "DiscordCanary.exe"),
-            (format!(r"{}\DiscordPTB\Update.exe", local_app_data), "DiscordPTB.exe"),
-            (format!(r"{}\DiscordDevelopment\Update.exe", local_app_data), "DiscordDevelopment.exe"),
-        ];
-
-        for (update_exe, proc_name) in &launchers {
-            if std::path::Path::new(update_exe).exists() {
-                Command::new(update_exe)
-                    .args(["--processStart", proc_name])
+        // Если был запущен конкретный клиент (например, портативный Phoenix / DiscordDevelopment.exe),
+        // пробуем перезапустить его напрямую либо через корневой лаунчер канала.
+        if let Some((_, ref running_exe)) = running_before {
+            let lower = running_exe.to_string_lossy().to_lowercase();
+            let is_managed_subdir = lower.contains("\\app-") || lower.contains("\\phoenix-");
+            if !is_managed_subdir && running_exe.exists() {
+                Command::new(running_exe)
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
-                    .map_err(|e| format!("Не удалось запустить Discord через {}: {}", update_exe, e))?;
+                    .map_err(|e| format!("Не удалось запустить {}: {}", running_exe.display(), e))?;
                 return Ok(());
+            }
+        }
+
+        let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let launchers = [
+            ("Discord", "Discord.exe"),
+            ("DiscordCanary", "DiscordCanary.exe"),
+            ("DiscordPTB", "DiscordPTB.exe"),
+            ("DiscordDevelopment", "DiscordDevelopment.exe"),
+        ];
+
+        // 1. Современный корневой лаунчер Discord.exe (корректно запускает как Electron app-*, так и Phoenix phoenix-*)
+        for (folder, exe_name) in &launchers {
+            let channel_dir = PathBuf::from(&local_app_data).join(folder);
+            let root_launcher = channel_dir.join(exe_name);
+            if root_launcher.exists() {
+                Command::new(&root_launcher)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить {}: {}", root_launcher.display(), e))?;
+                return Ok(());
+            }
+        }
+
+        // 2. Классический Squirrel Update.exe
+        for (folder, exe_name) in &launchers {
+            let update_exe = PathBuf::from(&local_app_data).join(folder).join("Update.exe");
+            if update_exe.exists() {
+                Command::new(&update_exe)
+                    .args(["--processStart", exe_name])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить Discord через {}: {}", update_exe.display(), e))?;
+                return Ok(());
+            }
+        }
+
+        // 3. Прямой запуск из последней папки phoenix-* или app-*
+        for (folder, exe_name) in &launchers {
+            let channel_dir = PathBuf::from(&local_app_data).join(folder);
+            if let Some((_, phoenix_dir)) = find_latest_phoenix_version(&channel_dir) {
+                let direct_exe = phoenix_dir.join(exe_name);
+                if direct_exe.exists() {
+                    Command::new(&direct_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .map_err(|e| format!("Не удалось запустить {}: {}", direct_exe.display(), e))?;
+                    return Ok(());
+                }
             }
         }
 
@@ -241,13 +545,15 @@ pub fn restart_discord() -> Result<(), String> {
             while let Some(parent) = curr.parent() {
                 if let Some(name) = parent.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with("app-") {
-                        let direct_exe = parent.join("Discord.exe");
-                        if direct_exe.exists() {
-                            Command::new(&direct_exe)
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn()
-                                .map_err(|e| format!("Не удалось запустить {}: {}", direct_exe.display(), e))?;
-                            return Ok(());
+                        for (_, exe_name) in &launchers {
+                            let direct_exe = parent.join(exe_name);
+                            if direct_exe.exists() {
+                                Command::new(&direct_exe)
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .spawn()
+                                    .map_err(|e| format!("Не удалось запустить {}: {}", direct_exe.display(), e))?;
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -261,6 +567,46 @@ pub fn restart_discord() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("Перезапуск Discord поддерживается только на Windows".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_phoenix_and_electron_paths() {
+        assert_eq!(
+            classify_discord_exe_path(Path::new(
+                r"C:\Users\demo\AppData\Local\Discord\phoenix-2.0.101321\Discord.exe"
+            )),
+            Some(DiscordClientRuntime::Phoenix)
+        );
+        assert_eq!(
+            classify_discord_exe_path(Path::new(
+                r"C:\Users\demo\AppData\Local\Discord\app-1.0.9273\Discord.exe"
+            )),
+            Some(DiscordClientRuntime::Electron)
+        );
+    }
+
+    #[test]
+    fn anti_pause_support_matches_active_runtime() {
+        let phoenix_active = DiscordClientStatus {
+            running_kind: Some(DiscordClientRuntime::Phoenix),
+            has_electron: true,
+            has_phoenix: true,
+            ..Default::default()
+        };
+        assert!(!phoenix_active.anti_pause_supported());
+
+        let electron_active = DiscordClientStatus {
+            running_kind: Some(DiscordClientRuntime::Electron),
+            has_electron: true,
+            has_phoenix: true,
+            ..Default::default()
+        };
+        assert!(electron_active.anti_pause_supported());
     }
 }
 
