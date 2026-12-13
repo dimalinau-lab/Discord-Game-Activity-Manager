@@ -258,6 +258,81 @@ impl AppSettings {
     }
 }
 
+const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE_NAME: &str = "DiscordGameActivityManager";
+
+fn format_autostart_command(exe_path: &Path) -> String {
+    format!("\"{}\" --autostart", exe_path.display())
+}
+
+#[cfg(windows)]
+fn run_hidden_reg(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("reg.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+pub(crate) fn is_windows_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        run_hidden_reg(&["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME])
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(crate) fn set_windows_autostart_enabled(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd_val = format_autostart_command(&exe);
+            let out = run_hidden_reg(&[
+                "add",
+                AUTOSTART_REG_KEY,
+                "/v",
+                AUTOSTART_VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        } else {
+            let out = run_hidden_reg(&[
+                "delete",
+                AUTOSTART_REG_KEY,
+                "/v",
+                AUTOSTART_VALUE_NAME,
+                "/f",
+            ])
+            .map_err(|e| e.to_string())?;
+            if out.status.success() || !is_windows_autostart_enabled() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows only".to_string())
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn is_window_visible_and_unminimized(main_hwnd: isize) -> bool {
     if main_hwnd == 0 {
@@ -476,6 +551,12 @@ impl ProcessJob {
     fn assign(&self, _raw_handle: std::os::windows::io::RawHandle) {}
 }
 
+#[derive(Clone, Debug)]
+struct QuestRewardsSummary {
+    completed_quests: Vec<String>,
+    skipped_quests: Vec<(String, String)>,
+}
+
 struct RunningProcess {
     game: ActiveGame,
     child: Child,
@@ -552,13 +633,15 @@ struct GameFarmerApp {
     quest_log_receiver: std::sync::mpsc::Receiver<String>,
     active_quest_status: Option<String>,
     active_quest_id: Option<String>,
+    active_quest_exe_label: Option<String>,
     quests_list: Vec<quest_api::DiscordQuestItem>,
     quests_loading: bool,
     quests_error: Option<String>,
     quests_enrolling_id: Option<String>,
     quests_filter: QuestFilter,
     quests_hide_completed: bool,
-    batch_video_running: bool,
+    batch_all_quests_running: bool,
+    quest_rewards_banner: Option<QuestRewardsSummary>,
     quests_event_tx: std::sync::mpsc::Sender<quest_api::QuestsSyncEvent>,
     quests_event_rx: std::sync::mpsc::Receiver<quest_api::QuestsSyncEvent>,
     anti_pause_active: bool,
@@ -591,6 +674,7 @@ struct GameFarmerApp {
 
     // Системный трей и single-instance guard
     minimize_to_tray: bool,
+    windows_autostart: bool,
     is_quitting: bool,
     is_hidden_to_tray: bool,
     main_hwnd: isize,
@@ -702,6 +786,7 @@ impl Default for GameFarmerApp {
             last_ipc_keepalive: Instant::now(),
             logs,
             minimize_to_tray: loaded_settings.minimize_to_tray,
+            windows_autostart: is_windows_autostart_enabled(),
             is_quitting: false,
             is_hidden_to_tray: false,
             main_hwnd: 0,
@@ -719,13 +804,15 @@ impl Default for GameFarmerApp {
             quest_log_receiver,
             active_quest_status: None,
             active_quest_id: None,
+            active_quest_exe_label: None,
             quests_list: Vec::new(),
             quests_loading: false,
             quests_error: None,
             quests_enrolling_id: None,
             quests_filter: QuestFilter::All,
             quests_hide_completed: false,
-            batch_video_running: false,
+            batch_all_quests_running: false,
+            quest_rewards_banner: None,
             quests_event_tx,
             quests_event_rx,
             anti_pause_active: anti_pause::is_anti_pause_installed(),
@@ -1117,6 +1204,13 @@ impl GameFarmerApp {
         self.show_add_game_modal = true;
     }
 
+    pub(crate) fn open_add_game_modal_prefilled(&mut self, name: String, app_id: String) {
+        self.add_game_name = name;
+        self.add_game_exe.clear();
+        self.add_game_id = app_id;
+        self.open_add_game_modal();
+    }
+
     pub(crate) fn add_or_update_custom_game(
         &mut self,
         name: String,
@@ -1236,7 +1330,7 @@ impl GameFarmerApp {
             self.app_mode = AppMode::Quests;
             self.active_quest_id = Some(quest.quest_id.clone());
             self.is_running = true;
-            self.batch_video_running = false;
+            self.batch_all_quests_running = false;
             self.batch_started_at = Some(Instant::now());
 
             let t = get_i18n(self.language);
@@ -1263,6 +1357,31 @@ impl GameFarmerApp {
             self.add_log(&t.log_timer_extended.replace("{1}", &needed_mins.to_string()));
         }
 
+        let (g_name, g_exe, g_id) = self.resolve_game_for_play_quest(&quest);
+        let exe_lbl = if g_exe.is_empty() {
+            g_name.clone()
+        } else {
+            Self::clean_exe_name(&g_exe)
+        };
+
+        self.launch_single_game_with_ctx(g_name, g_exe, g_id, Some(ctx), Some(quest.quest_id));
+        self.active_quest_exe_label = Some(exe_lbl);
+        self.app_mode = AppMode::Quests;
+    }
+
+    pub(crate) fn resolved_play_exe_for_quest(
+        &self,
+        quest: &quest_api::DiscordQuestItem,
+    ) -> Option<String> {
+        let (_, g_exe, _) = self.resolve_game_for_play_quest(quest);
+        let clean = Self::clean_exe_name(&g_exe);
+        Self::is_detectable_win_exe(&clean).then_some(clean)
+    }
+
+    fn resolve_game_for_play_quest(&self, quest: &quest_api::DiscordQuestItem) -> (String, String, String) {
+        let Some(ref ptask) = quest.play_task else {
+            return (quest.game_title.clone(), String::new(), quest.app_id.clone());
+        };
         let target_app_id = if ptask.app_id.is_empty() {
             quest.app_id.clone()
         } else {
@@ -1287,56 +1406,144 @@ impl GameFarmerApp {
             })
             .cloned();
 
-        let (g_name, g_exe, g_id) = match matched {
-            Some(g) => (g.name, g.exe, if g.id.is_empty() { target_app_id } else { g.id }),
+        match matched {
+            Some(g) => (
+                g.name,
+                g.exe,
+                if g.id.is_empty() { target_app_id } else { g.id },
+            ),
             None => (quest.game_title.clone(), String::new(), target_app_id),
-        };
-
-        self.launch_single_game_with_ctx(g_name, g_exe, g_id, Some(ctx), Some(quest.quest_id));
-        self.app_mode = AppMode::Quests;
+        }
     }
 
-    pub(crate) fn launch_all_video_quests(&mut self, ctx: egui::Context) {
+    pub(crate) fn launch_all_quests(&mut self, ctx: egui::Context) {
         let Some(token) = self.discord_token.clone() else {
             return;
         };
-        let video_quests: Vec<quest_api::DiscordQuestItem> = self
+
+        let pending: Vec<quest_api::DiscordQuestItem> = self
             .quests_list
             .iter()
-            .filter(|q| !q.completed && q.has_video())
+            .filter(|q| !q.completed)
             .cloned()
             .collect();
-        if video_quests.is_empty() {
+        if pending.is_empty() {
             return;
         }
 
-        let total_rem_secs: u64 = video_quests
-            .iter()
-            .filter_map(|q| q.video_task.as_ref())
-            .map(|vt| vt.target_seconds.saturating_sub(vt.current_seconds))
-            .sum();
-        let needed_mins = (((total_rem_secs + 59) / 60) as u32 + 2).clamp(2, 120);
-        if self.interval_minutes < needed_mins {
-            self.interval_minutes = needed_mins;
+        let t = get_i18n(self.language);
+        let dummy_exe = Self::find_dummy_executable();
+        let mut plan: Vec<quest_api::AllQuestPlanItem> = Vec::new();
+        let mut initial_skipped: Vec<(String, String)> = Vec::new();
+
+        for q in pending {
+            if q.has_video() {
+                // Вариант 1A: при наличии видео и игры предпочитаем видео (быстрее)
+                plan.push(quest_api::AllQuestPlanItem {
+                    quest: q,
+                    play_spec: None,
+                });
+            } else if q.is_stream_only() {
+                initial_skipped.push((q.quest_name.clone(), t.quest_skip_stream.to_string()));
+            } else if q.has_runnable_play() {
+                let (raw_name, g_exe, g_id) = self.resolve_game_for_play_quest(&q);
+                let clean_title = if let Some(idx) = raw_name.find('[') {
+                    raw_name[..idx].trim().to_string()
+                } else {
+                    raw_name
+                };
+                let clean_exe = Self::clean_exe_name(&g_exe);
+                let stub_path = dummy_exe
+                    .as_ref()
+                    .map(|d| Self::prepare_game_stub(d, &clean_exe));
+                if !g_id.is_empty() {
+                    self.icon_cache.ensure_requested(&g_id);
+                }
+                let icon_png_path = if g_id.is_empty() {
+                    None
+                } else {
+                    Some(self.icon_cache.png_path(&g_id))
+                };
+                let (bg, fg) = theme::monogram_palette(&clean_title);
+                plan.push(quest_api::AllQuestPlanItem {
+                    quest: q,
+                    play_spec: Some(quest_api::PlayQuestLaunchSpec {
+                        game_name: clean_title,
+                        exe_name: clean_exe,
+                        app_id: g_id,
+                        stub_path,
+                        icon_png_path,
+                        icon_bg: format!("{},{},{}", bg.r(), bg.g(), bg.b()),
+                        icon_fg: format!("{},{},{}", fg.r(), fg.g(), fg.b()),
+                    }),
+                });
+            } else if q.is_achievement_only() {
+                if !q.enrolled {
+                    plan.push(quest_api::AllQuestPlanItem {
+                        quest: q,
+                        play_spec: None,
+                    });
+                } else {
+                    initial_skipped.push((q.quest_name.clone(), t.quest_skip_achievement.to_string()));
+                }
+            } else {
+                let reason = q
+                    .other_task_label
+                    .clone()
+                    .unwrap_or_else(|| "unsupported".to_string());
+                initial_skipped.push((q.quest_name.clone(), reason));
+            }
+        }
+
+        if !initial_skipped.is_empty() {
+            self.add_log(&t.log_all_quests_skipped.replace("{1}", &initial_skipped.len().to_string()));
+        }
+        if plan.is_empty() {
+            if !initial_skipped.is_empty() {
+                self.quest_rewards_banner = Some(QuestRewardsSummary {
+                    completed_quests: Vec::new(),
+                    skipped_quests: initial_skipped,
+                });
+            }
+            return;
         }
 
         self.stop_all_active_games();
         self.discord_ipc.clear_activity();
+        self.quest_rewards_banner = None;
         self.app_mode = AppMode::Quests;
         self.is_running = true;
-        self.batch_video_running = true;
-        self.batch_started_at = Some(Instant::now());
+        self.batch_all_quests_running = true;
+        self.batch_started_at = None;
 
-        let t = get_i18n(self.language);
-        self.add_log(
-            &t.log_all_videos_started.replace("{1}", &video_quests.len().to_string()),
-        );
+        self.add_log(&t.log_all_quests_started.replace("{1}", &plan.len().to_string()));
 
         let stop_sig = Arc::new(AtomicBool::new(false));
         self.quest_stop_signal = Some(Arc::clone(&stop_sig));
-        let log_tx = self.quest_log_sender.clone();
-        let ev_tx = self.quests_event_tx.clone();
-        quest_api::spawn_all_video_quests_worker(token, video_quests, stop_sig, log_tx, ev_tx, ctx);
+
+        #[cfg(windows)]
+        let job_handle_raw = self.job_object.handle as isize;
+        #[cfg(not(windows))]
+        let job_handle_raw = 0isize;
+
+        let cfg = quest_api::AllQuestsBatchConfig {
+            token,
+            plan,
+            initial_skipped,
+            stop_signal: stop_sig,
+            status_sender: self.quest_log_sender.clone(),
+            event_sender: self.quests_event_tx.clone(),
+            discord_ipc: self.discord_ipc.clone(),
+            job_handle_raw,
+            main_hwnd: self.main_hwnd,
+            tray_notifier: self.tray_manager.as_ref().map(|tm| tm.notifier()),
+            tray_notify_title: t.quest_rewards_tray_title.to_string(),
+            tray_notify_body_template: t.quest_rewards_tray_body.to_string(),
+            stall_skip_reason: t.quest_skip_stalled.to_string(),
+            achievement_skip_reason: t.quest_skip_achievement.to_string(),
+            ctx,
+        };
+        quest_api::spawn_all_quests_worker(cfg);
     }
 
     fn add_log(&mut self, text: &str) {
@@ -1472,7 +1679,8 @@ impl GameFarmerApp {
     fn stop_all_active_games(&mut self) {
         self.active_quest_status = None;
         self.active_quest_id = None;
-        self.batch_video_running = false;
+        self.active_quest_exe_label = None;
+        self.batch_all_quests_running = false;
         if let Some(sig) = self.quest_stop_signal.take() {
             sig.store(true, Ordering::Relaxed);
         }
@@ -1874,141 +2082,6 @@ impl GameFarmerApp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_deserialize_without_discord_token_field() {
-        let legacy_json = r#"{
-            "language": "Ru",
-            "ui_scale": "Normal",
-            "interval_minutes": 15,
-            "batch_size": 8
-        }"#;
-        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy settings");
-        assert_eq!(parsed.discord_token, None);
-    }
-
-    #[test]
-    fn operating_mode_capabilities_and_legacy_migration() {
-        assert!(!OperatingMode::PhoenixNoQuests.quests_tab_visible());
-        assert!(!OperatingMode::PhoenixNoQuests.allow_api());
-        assert!(!OperatingMode::PhoenixNoQuests.allow_local_token_extract());
-
-        assert!(OperatingMode::ClassicElectron.quests_tab_visible());
-        assert!(OperatingMode::ClassicElectron.allow_api());
-        assert!(OperatingMode::ClassicElectron.allow_local_token_extract());
-
-        assert!(OperatingMode::PhoenixAdvanced.quests_tab_visible());
-        assert!(OperatingMode::PhoenixAdvanced.allow_api());
-        assert!(!OperatingMode::PhoenixAdvanced.allow_local_token_extract());
-
-        let legacy_classic: AppSettings =
-            serde_json::from_str(r#"{"safe_no_api_mode": false}"#).expect("legacy classic");
-        assert_eq!(legacy_classic.resolved_operating_mode(), OperatingMode::ClassicElectron);
-
-        let legacy_safe: AppSettings =
-            serde_json::from_str(r#"{"safe_no_api_mode": true}"#).expect("legacy safe");
-        assert_eq!(legacy_safe.resolved_operating_mode(), OperatingMode::PhoenixNoQuests);
-
-        let explicit_adv: AppSettings = serde_json::from_str(
-            r#"{"safe_no_api_mode": false, "operating_mode": "PhoenixAdvanced"}"#,
-        )
-        .expect("explicit phoenix advanced");
-        assert_eq!(explicit_adv.resolved_operating_mode(), OperatingMode::PhoenixAdvanced);
-    }
-
-    #[test]
-    fn settings_roundtrip_with_discord_token() {
-        let mut cfg = AppSettings::default();
-        cfg.discord_token = Some("test.token.value".to_string());
-        let json = serde_json::to_string(&cfg).expect("serialize settings");
-        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
-        assert_eq!(parsed.discord_token.as_deref(), Some("test.token.value"));
-    }
-
-    #[test]
-    fn sync_stub_file_refreshes_same_size_stale_stub() {
-        let dir = std::env::temp_dir().join(format!("dgf_stub_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let dummy = dir.join("dummy_game.exe");
-        let stub = dir.join("sub/hero_siege.exe");
-        std::fs::write(&dummy, b"NEW_STUB_DATA_V2").unwrap();
-        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
-        std::fs::write(&stub, b"OLD_STUB_DATA_V1").unwrap();
-
-        // Same 16-byte length, different bytes: must overwrite
-        assert!(GameFarmerApp::sync_stub_file(&dummy, &stub));
-        assert_eq!(std::fs::read(&stub).unwrap(), b"NEW_STUB_DATA_V2");
-
-        // Identical content: no redundant copy
-        assert!(!GameFarmerApp::sync_stub_file(&dummy, &stub));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn detectable_win_exe_filter() {
-        assert!(GameFarmerApp::is_detectable_win_exe("hero_siege.exe"));
-        assert!(GameFarmerApp::is_detectable_win_exe("bin/x64/cyberpunk2077.exe"));
-        assert!(!GameFarmerApp::is_detectable_win_exe(""));
-        assert!(!GameFarmerApp::is_detectable_win_exe("game.app/Contents/MacOS/game"));
-        assert!(GameFarmerApp::is_detectable_win_exe("gta6.exe"));
-        assert!(GameFarmerApp::is_detectable_win_exe("petitplanet.exe"));
-    }
-
-    #[test]
-    fn petit_planet_queries_matching() {
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет пленет"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет планет"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит пленет"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит планет"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petit planet"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petitplanet"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "гача"));
-        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "аниме"));
-        assert!(!game_matches_query("Genshin Impact", "genshinimpact.exe", "пет пленет"));
-    }
-
-    #[test]
-    fn gta_queries_matching() {
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта 6"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта6"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta 6"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta6"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta vi"));
-        assert!(!game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "гта 6"));
-        assert!(!game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "gta 6"));
-        assert!(game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "гта 5"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта"));
-        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta"));
-    }
-
-    #[test]
-    fn custom_fonts_support_all_ui_emojis() {
-        let fonts = egui::epaint::text::Fonts::new(1.0, 2048, build_custom_font_definitions());
-        let mut lock = fonts.lock();
-        let samples = [
-            "🎮", "🎯", "✨", "⚠️", "⏹", "★", "☆", "●", "○", "💥", "⚡", "📦", "🎨",
-            "↻", "☰", "⊞", "❐", "□", "✕", "⚙", "▲", "▼", "↗", "←", "→", "■", "—",
-        ];
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            let font_id = egui::FontId::new(14.0, family.clone());
-            for sample in samples {
-                assert!(
-                    lock.fonts.has_glyphs(&font_id, sample),
-                    "Шрифт {:?} не поддерживает символ {:?}",
-                    family,
-                    sample
-                );
-            }
-        }
-    }
-}
-
 impl eframe::App for GameFarmerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Обработка закрытия окна (сворачивание в трей при клике на крестик)
@@ -2024,6 +2097,8 @@ impl eframe::App for GameFarmerApp {
             let tooltip = if self.is_running {
                 if let Some(first_rp) = self.running_processes.first() {
                     format!("Discord Farmer: {} (активно: {})", first_rp.game.name, self.running_processes.len())
+                } else if let Some(ref exe_lbl) = self.active_quest_exe_label {
+                    format!("Discord Farmer: {}", exe_lbl)
                 } else {
                     "Discord Game Farmer (Активен)".to_string()
                 }
@@ -2199,11 +2274,15 @@ impl eframe::App for GameFarmerApp {
                                 if let Some(ref mut vt) = q.video_task {
                                     vt.current_seconds = current_seconds;
                                 }
+                            } else if task_kind == quest_api::QuestTaskKind::AchievementActivity {
+                                if let Some(ref mut at) = q.achievement_task {
+                                    at.current_seconds = current_seconds;
+                                }
                             } else if let Some(ref mut pt) = q.play_task {
                                 pt.current_seconds = current_seconds;
                             }
                             q.completed = completed;
-                            if completed && self.is_running && !self.batch_video_running {
+                            if completed && self.is_running && !self.batch_all_quests_running {
                                 let matches_active = self.active_quest_id.as_deref() == Some(&quest_id)
                                     || (self.app_mode != AppMode::RandomBatch
                                         && !q.app_id.is_empty()
@@ -2221,14 +2300,47 @@ impl eframe::App for GameFarmerApp {
                         self.add_log(t.log_quest_completed_stopped);
                     }
                 }
-                quest_api::QuestsSyncEvent::BatchVideoFinished => {
-                    if self.batch_video_running {
-                        self.batch_video_running = false;
+                quest_api::QuestsSyncEvent::ActiveQuestChanged {
+                    quest_id,
+                    active_label,
+                } => {
+                    if self.batch_all_quests_running {
+                        self.active_quest_id = quest_id;
+                        self.active_quest_exe_label = active_label;
+                    }
+                }
+                quest_api::QuestsSyncEvent::AllQuestsFinished {
+                    completed_quests,
+                    skipped_quests,
+                    stopped_early,
+                } => {
+                    if self.batch_all_quests_running {
+                        self.batch_all_quests_running = false;
                         self.is_running = false;
                         self.batch_started_at = None;
                         self.active_quest_id = None;
+                        self.active_quest_exe_label = None;
+                        self.active_quest_status = None;
+                        self.discord_ipc.clear_activity();
                         let t = get_i18n(self.language);
-                        self.add_log(t.log_all_videos_done);
+                        if !skipped_quests.is_empty() {
+                            self.add_log(
+                                &t.log_all_quests_skipped
+                                    .replace("{1}", &skipped_quests.len().to_string()),
+                            );
+                        }
+                        if !stopped_early {
+                            if !completed_quests.is_empty() {
+                                self.add_log(t.log_all_quests_done);
+                                self.timer_attention_pending = true;
+                            }
+                            if !completed_quests.is_empty() || !skipped_quests.is_empty() {
+                                self.quest_rewards_banner = Some(QuestRewardsSummary {
+                                    completed_quests,
+                                    skipped_quests,
+                                });
+                            }
+                        }
                     }
                 }
                 quest_api::QuestsSyncEvent::DurationHint { needed_minutes } => {
@@ -2329,10 +2441,12 @@ impl eframe::App for GameFarmerApp {
                 self.last_second_tick = Instant::now();
             }
 
-            if let Some(started_at) = self.batch_started_at {
-                let target_duration = Duration::from_secs((self.interval_minutes as u64) * 60);
-                if started_at.elapsed() >= target_duration {
-                    self.handle_timer_finished();
+            if !self.batch_all_quests_running {
+                if let Some(started_at) = self.batch_started_at {
+                    let target_duration = Duration::from_secs((self.interval_minutes as u64) * 60);
+                    if started_at.elapsed() >= target_duration {
+                        self.handle_timer_finished();
+                    }
                 }
             }
 
@@ -2583,6 +2697,9 @@ fn main() -> eframe::Result<()> {
             }
             if autostart {
                 app.launch_random_batch();
+                if app.minimize_to_tray {
+                    app.hide_to_tray(&cc.egui_ctx);
+                }
             }
             Ok(Box::new(app))
         }),
@@ -2666,5 +2783,149 @@ impl GameFarmerApp {
             self.token_input = normalized.clone();
         }
         self.apply_token(Some(normalized));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_deserialize_without_discord_token_field() {
+        let legacy_json = r#"{
+            "language": "Ru",
+            "ui_scale": "Normal",
+            "interval_minutes": 15,
+            "batch_size": 8
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert_eq!(parsed.discord_token, None);
+    }
+
+    #[test]
+    fn operating_mode_capabilities_and_legacy_migration() {
+        assert!(!OperatingMode::PhoenixNoQuests.quests_tab_visible());
+        assert!(!OperatingMode::PhoenixNoQuests.allow_api());
+        assert!(!OperatingMode::PhoenixNoQuests.allow_local_token_extract());
+
+        assert!(OperatingMode::ClassicElectron.quests_tab_visible());
+        assert!(OperatingMode::ClassicElectron.allow_api());
+        assert!(OperatingMode::ClassicElectron.allow_local_token_extract());
+
+        assert!(OperatingMode::PhoenixAdvanced.quests_tab_visible());
+        assert!(OperatingMode::PhoenixAdvanced.allow_api());
+        assert!(!OperatingMode::PhoenixAdvanced.allow_local_token_extract());
+
+        let legacy_classic: AppSettings =
+            serde_json::from_str(r#"{"safe_no_api_mode": false}"#).expect("legacy classic");
+        assert_eq!(legacy_classic.resolved_operating_mode(), OperatingMode::ClassicElectron);
+
+        let legacy_safe: AppSettings =
+            serde_json::from_str(r#"{"safe_no_api_mode": true}"#).expect("legacy safe");
+        assert_eq!(legacy_safe.resolved_operating_mode(), OperatingMode::PhoenixNoQuests);
+
+        let explicit_adv: AppSettings = serde_json::from_str(
+            r#"{"safe_no_api_mode": false, "operating_mode": "PhoenixAdvanced"}"#,
+        )
+        .expect("explicit phoenix advanced");
+        assert_eq!(explicit_adv.resolved_operating_mode(), OperatingMode::PhoenixAdvanced);
+    }
+
+    #[test]
+    fn settings_roundtrip_with_discord_token() {
+        let mut cfg = AppSettings::default();
+        cfg.discord_token = Some("test.token.value".to_string());
+        let json = serde_json::to_string(&cfg).expect("serialize settings");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed.discord_token.as_deref(), Some("test.token.value"));
+    }
+
+    #[test]
+    fn sync_stub_file_refreshes_same_size_stale_stub() {
+        let dir = std::env::temp_dir().join(format!("dgf_stub_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dummy = dir.join("dummy_game.exe");
+        let stub = dir.join("sub/hero_siege.exe");
+        std::fs::write(&dummy, b"NEW_STUB_DATA_V2").unwrap();
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        std::fs::write(&stub, b"OLD_STUB_DATA_V1").unwrap();
+
+        // Same 16-byte length, different bytes: must overwrite
+        assert!(GameFarmerApp::sync_stub_file(&dummy, &stub));
+        assert_eq!(std::fs::read(&stub).unwrap(), b"NEW_STUB_DATA_V2");
+
+        // Identical content: no redundant copy
+        assert!(!GameFarmerApp::sync_stub_file(&dummy, &stub));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detectable_win_exe_filter() {
+        assert!(GameFarmerApp::is_detectable_win_exe("hero_siege.exe"));
+        assert!(GameFarmerApp::is_detectable_win_exe("bin/x64/cyberpunk2077.exe"));
+        assert!(!GameFarmerApp::is_detectable_win_exe(""));
+        assert!(!GameFarmerApp::is_detectable_win_exe("game.app/Contents/MacOS/game"));
+        assert!(GameFarmerApp::is_detectable_win_exe("gta6.exe"));
+        assert!(GameFarmerApp::is_detectable_win_exe("petitplanet.exe"));
+    }
+
+    #[test]
+    fn petit_planet_queries_matching() {
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет пленет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "пет планет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит пленет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "петит планет"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petit planet"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "petitplanet"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "гача"));
+        assert!(game_matches_query("Petit Planet", "petitplanet.exe", "аниме"));
+        assert!(!game_matches_query("Genshin Impact", "genshinimpact.exe", "пет пленет"));
+    }
+
+    #[test]
+    fn gta_queries_matching() {
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта 6"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта6"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta 6"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta6"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta vi"));
+        assert!(!game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "гта 6"));
+        assert!(!game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "gta 6"));
+        assert!(game_matches_query("Grand Theft Auto V Legacy", "gta5.exe", "гта 5"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "гта"));
+        assert!(game_matches_query("Grand Theft Auto VI", "gta6.exe", "gta"));
+    }
+
+    #[test]
+    fn autostart_command_quotes_path_and_flag() {
+        let p = Path::new(r"C:\Users\Test User\AppData\Local\Programs\DiscordGameFarmer\discord-game-farmer.exe");
+        assert_eq!(
+            format_autostart_command(p),
+            "\"C:\\Users\\Test User\\AppData\\Local\\Programs\\DiscordGameFarmer\\discord-game-farmer.exe\" --autostart"
+        );
+    }
+
+    #[test]
+    fn custom_fonts_support_all_ui_emojis() {
+        let fonts = egui::epaint::text::Fonts::new(1.0, 2048, build_custom_font_definitions());
+        let mut lock = fonts.lock();
+        let samples = [
+            "🎮", "🎯", "✨", "⚠️", "⏹", "★", "☆", "●", "○", "💥", "⚡", "📦", "🎨",
+            "↻", "☰", "⊞", "❐", "□", "✕", "⚙", "▲", "▼", "↗", "←", "→", "■", "—",
+        ];
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let font_id = egui::FontId::new(14.0, family.clone());
+            for sample in samples {
+                assert!(
+                    lock.fonts.has_glyphs(&font_id, sample),
+                    "Шрифт {:?} не поддерживает символ {:?}",
+                    family,
+                    sample
+                );
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use crate::{
-    anti_pause, game_matches_query, get_i18n, quest_api::{self, QuestTaskKind}, theme, updater::UpdateStatus,
+    anti_pause, game_matches_query, get_i18n, quest_api::{self, QuestProgressUnit, QuestTaskKind}, theme, updater::UpdateStatus,
     AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, OperatingMode, QuestFilter, UiScale,
 };
 
@@ -488,8 +488,8 @@ impl GameFarmerApp {
                                 .as_deref()
                                 .and_then(|qid| self.quests_list.iter().find(|q| q.quest_id == qid))
                                 .map(|q| q.quest_name.as_str())
-                                .unwrap_or(if self.batch_video_running {
-                                    t.quest_btn_all_videos
+                                .unwrap_or(if self.batch_all_quests_running {
+                                    t.quest_btn_all_quests
                                 } else {
                                     "Discord Quest"
                                 });
@@ -502,6 +502,16 @@ impl GameFarmerApp {
                                 )
                                 .truncate(),
                             );
+                            if let Some(ref exe_lbl) = self.active_quest_exe_label {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(t.active_process_info.replace("{}", exe_lbl))
+                                            .size(10.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         } else if self.running_processes.len() == 1 {
                             let proc = &self.running_processes[0];
                             ui.add(
@@ -1318,7 +1328,10 @@ impl GameFarmerApp {
 
         let mut quest_to_enroll: Option<String> = None;
         let mut quest_to_launch: Option<(crate::quest_api::DiscordQuestItem, bool)> = None;
-        let mut launch_all_videos = false;
+        let mut quest_to_pick_exe: Option<(String, String)> = None;
+        let mut open_discord_link: Option<String> = None;
+        let mut launch_all_quests = false;
+        let mut dismiss_rewards_banner = false;
         let mut should_stop = false;
 
         let panel_fill = self.parallax_theme.quest_panel_fill();
@@ -1374,6 +1387,121 @@ impl GameFarmerApp {
 
                     draw_h_divider(ui);
 
+                    if let Some(ref summary) = self.quest_rewards_banner {
+                        let has_completed = !summary.completed_quests.is_empty();
+                        let banner_frame = egui::Frame::none()
+                            .fill(if has_completed {
+                                Color32::from_rgb(10, 26, 20)
+                            } else {
+                                theme::BADGE_AMBER_BG
+                            })
+                            .stroke(Stroke::new(
+                                1.2_f32,
+                                if has_completed {
+                                    theme::ACTIVE_GREEN_BORDER
+                                } else {
+                                    theme::BADGE_AMBER_BORDER
+                                },
+                            ))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 12.0));
+                        banner_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let header_txt = if has_completed {
+                                    t.quest_rewards_banner_title.to_string()
+                                } else {
+                                    t.quest_rewards_skipped_note
+                                        .replace("{1}", &summary.skipped_quests.len().to_string())
+                                };
+                                ui.label(
+                                    RichText::new(header_txt)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if has_completed {
+                                            theme::ACTIVE_GREEN_TEXT
+                                        } else {
+                                            theme::BADGE_AMBER_TEXT
+                                        }),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(theme::outline_button(
+                                            t.quest_rewards_dismiss,
+                                            theme::TEXT_SECONDARY,
+                                        ))
+                                        .clicked()
+                                    {
+                                        dismiss_rewards_banner = true;
+                                    }
+                                });
+                            });
+                            if has_completed {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        t.quest_rewards_banner_sub
+                                            .replace("{1}", &summary.completed_quests.len().to_string()),
+                                    )
+                                    .size(11.5)
+                                    .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+                                for name in &summary.completed_quests {
+                                    ui.label(
+                                        RichText::new(format!("• {}", name))
+                                            .size(11.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                }
+                            }
+                            if !summary.skipped_quests.is_empty() {
+                                ui.add_space(4.0);
+                                if has_completed {
+                                    ui.label(
+                                        RichText::new(
+                                            t.quest_rewards_skipped_note
+                                                .replace("{1}", &summary.skipped_quests.len().to_string()),
+                                        )
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme::BADGE_AMBER_TEXT),
+                                    );
+                                }
+                                for (q_name, reason) in &summary.skipped_quests {
+                                    ui.label(
+                                        RichText::new(format!("• {} — {}", q_name, reason))
+                                            .size(10.5)
+                                            .color(theme::BADGE_AMBER_TEXT),
+                                    );
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(220.0, 30.0),
+                                        theme::white_primary_button(t.quests_open_discord_btn),
+                                    )
+                                    .clicked()
+                                {
+                                    open_discord_link = Some("discord://-/quests".to_string());
+                                }
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(170.0, 30.0),
+                                        theme::outline_button(t.quests_open_web_btn, theme::TEXT_PRIMARY),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx()
+                                        .open_url(egui::OpenUrl::new_tab("https://discord.com/quest-home"));
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                    }
+
                     if !self.operating_mode.allow_api() {
                         ui.label(
                             RichText::new(t.quests_safe_intro)
@@ -1411,7 +1539,7 @@ impl GameFarmerApp {
                                 )
                                 .clicked()
                             {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab("discord://-/quests"));
+                                open_discord_link = Some("discord://-/quests".to_string());
                             }
                             if ui
                                 .add_sized(
@@ -1469,10 +1597,12 @@ impl GameFarmerApp {
                     } else if self.quests_list.is_empty() {
                         ui.label(RichText::new(t.quests_empty).size(12.0).color(theme::TEXT_SECONDARY));
                     } else {
-                        let has_pending_videos = self
-                            .quests_list
-                            .iter()
-                            .any(|q| !q.completed && q.has_video());
+                        let has_pending_quests = self.quests_list.iter().any(|q| {
+                            !q.completed
+                                && (q.has_video()
+                                    || q.has_runnable_play()
+                                    || (q.is_achievement_only() && !q.enrolled))
+                        });
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1508,7 +1638,7 @@ impl GameFarmerApp {
                             ui.checkbox(&mut self.quests_hide_completed, t.quest_hide_completed);
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.batch_video_running {
+                                if self.batch_all_quests_running {
                                     if ui
                                         .add_sized(
                                             Vec2::new(136.0, 26.0),
@@ -1518,12 +1648,12 @@ impl GameFarmerApp {
                                     {
                                         should_stop = true;
                                     }
-                                } else if has_pending_videos
+                                } else if has_pending_quests
                                     && ui
-                                        .add(theme::white_primary_button(t.quest_btn_all_videos))
+                                        .add(theme::white_primary_button(t.quest_btn_all_quests))
                                         .clicked()
                                 {
-                                    launch_all_videos = true;
+                                    launch_all_quests = true;
                                 }
                             });
                         });
@@ -1550,6 +1680,13 @@ impl GameFarmerApp {
                                 && self.active_quest_id.as_deref() == Some(quest.quest_id.as_str());
                             let is_enrolling = self.quests_enrolling_id.as_deref()
                                 == Some(quest.quest_id.as_str());
+                            let is_desktop_play = quest
+                                .play_task
+                                .as_ref()
+                                .is_some_and(|pt| pt.kind == QuestTaskKind::PlayDesktop);
+                            let missing_exe = is_desktop_play
+                                && !quest.completed
+                                && self.resolved_play_exe_for_quest(quest).is_none();
 
                             if !quest.app_id.is_empty() {
                                 self.icon_cache.ensure_requested(&quest.app_id);
@@ -1586,15 +1723,20 @@ impl GameFarmerApp {
                                     }
 
                                     ui.add_space(6.0);
+                                    let exe_btn_extra = if missing_exe && quest.enrolled && !is_active {
+                                        66.0
+                                    } else {
+                                        0.0
+                                    };
                                     let action_w = if quest.has_video()
-                                        && quest.has_play()
+                                        && quest.has_runnable_play()
                                         && quest.enrolled
                                         && !quest.completed
                                         && !is_active
                                     {
-                                        178.0
+                                        178.0 + exe_btn_extra
                                     } else {
-                                        136.0
+                                        136.0 + exe_btn_extra
                                     };
                                     let info_w = (ui.available_width() - action_w - 14.0).max(140.0);
 
@@ -1655,37 +1797,57 @@ impl GameFarmerApp {
                                                         Color32::from_rgb(130, 225, 255),
                                                     );
                                                 }
+                                                if missing_exe {
+                                                    theme::draw_badge(
+                                                        ui,
+                                                        t.quest_no_exe_hint,
+                                                        theme::BADGE_AMBER_BG,
+                                                        theme::BADGE_AMBER_BORDER,
+                                                        theme::BADGE_AMBER_TEXT,
+                                                    );
+                                                }
                                             });
 
-                                            let (cur_secs, tgt_secs, is_video_prog) =
+                                            let (cur_secs, tgt_secs, prog_unit) =
                                                 quest.primary_progress();
                                             let target = tgt_secs.max(1);
                                             let pct = ((cur_secs * 100) / target).min(100);
-                                            let sub_line = if is_video_prog {
-                                                format!(
+                                            let sub_line = match prog_unit {
+                                                QuestProgressUnit::VideoSeconds => format!(
                                                     "{} · {}/{} s ({}%)",
                                                     quest.game_title,
                                                     cur_secs.min(target),
                                                     target,
                                                     pct
-                                                )
-                                            } else {
-                                                let cur_min = cur_secs / 60;
-                                                let tgt_min = (target + 59) / 60;
-                                                format!(
-                                                    "{} · {}/{} {} ({}%)",
+                                                ),
+                                                QuestProgressUnit::PlayMinutes => {
+                                                    let cur_min = cur_secs / 60;
+                                                    let tgt_min = (target + 59) / 60;
+                                                    format!(
+                                                        "{} · {}/{} {} ({}%)",
+                                                        quest.game_title,
+                                                        cur_min.min(tgt_min),
+                                                        tgt_min,
+                                                        t.min_unit,
+                                                        pct
+                                                    )
+                                                }
+                                                QuestProgressUnit::Steps => format!(
+                                                    "{} · {}/{} ({}%)",
                                                     quest.game_title,
-                                                    cur_min.min(tgt_min),
-                                                    tgt_min,
-                                                    t.min_unit,
+                                                    cur_secs.min(target),
+                                                    target,
                                                     pct
-                                                )
+                                                ),
                                             };
-                                            ui.label(
+                                            let sub_resp = ui.label(
                                                 RichText::new(sub_line)
                                                     .size(10.5)
                                                     .color(theme::TEXT_SECONDARY),
                                             );
+                                            if let Some(ref desc) = quest.task_description {
+                                                sub_resp.on_hover_text(desc);
+                                            }
                                             draw_slim_progress_bar(
                                                 ui,
                                                 (info_w - 8.0).max(80.0),
@@ -1709,7 +1871,10 @@ impl GameFarmerApp {
                                                 theme::ACTIVE_GREEN_BORDER,
                                                 theme::ACTIVE_GREEN_TEXT,
                                             );
-                                        } else if !quest.has_video() && !quest.has_play() {
+                                        } else if !quest.has_video()
+                                            && !quest.has_runnable_play()
+                                            && !quest.is_achievement()
+                                        {
                                             theme::draw_badge(
                                                 ui,
                                                 t.quest_other_only,
@@ -1732,6 +1897,21 @@ impl GameFarmerApp {
                                             {
                                                 quest_to_enroll = Some(quest.quest_id.clone());
                                             }
+                                        } else if quest.is_achievement_only() {
+                                            let btn = ui
+                                                .add_sized(
+                                                    Vec2::new(action_w, 28.0),
+                                                    theme::white_primary_button(
+                                                        t.quest_btn_open_discord,
+                                                    ),
+                                                )
+                                                .on_hover_text(t.quest_open_discord_tooltip);
+                                            if btn.clicked() {
+                                                open_discord_link = Some(format!(
+                                                    "discord://-/quests/{}",
+                                                    quest.quest_id
+                                                ));
+                                            }
                                         } else if is_active {
                                             if ui
                                                 .add_sized(
@@ -1742,7 +1922,7 @@ impl GameFarmerApp {
                                             {
                                                 should_stop = true;
                                             }
-                                        } else if quest.has_video() && quest.has_play() {
+                                        } else if quest.has_video() && quest.has_runnable_play() {
                                             if ui
                                                 .add_sized(
                                                     Vec2::new(86.0, 28.0),
@@ -1761,6 +1941,26 @@ impl GameFarmerApp {
                                             {
                                                 quest_to_launch = Some((quest.clone(), true));
                                             }
+                                            if missing_exe
+                                                && ui
+                                                    .add_sized(
+                                                        Vec2::new(60.0, 28.0),
+                                                        theme::outline_button(
+                                                            t.quest_pick_exe_btn,
+                                                            theme::BADGE_AMBER_TEXT,
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                let aid = quest
+                                                    .play_task
+                                                    .as_ref()
+                                                    .filter(|p| !p.app_id.is_empty())
+                                                    .map(|p| p.app_id.clone())
+                                                    .unwrap_or_else(|| quest.app_id.clone());
+                                                quest_to_pick_exe =
+                                                    Some((quest.game_title.clone(), aid));
+                                            }
                                         } else if quest.has_video() {
                                             if ui
                                                 .add_sized(
@@ -1771,14 +1971,37 @@ impl GameFarmerApp {
                                             {
                                                 quest_to_launch = Some((quest.clone(), true));
                                             }
-                                        } else if ui
-                                            .add_sized(
-                                                Vec2::new(action_w, 28.0),
-                                                theme::white_primary_button(t.quest_btn_play),
-                                            )
-                                            .clicked()
-                                        {
-                                            quest_to_launch = Some((quest.clone(), false));
+                                        } else {
+                                            let play_w = if missing_exe { 130.0 } else { action_w };
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(play_w, 28.0),
+                                                    theme::white_primary_button(t.quest_btn_play),
+                                                )
+                                                .clicked()
+                                            {
+                                                quest_to_launch = Some((quest.clone(), false));
+                                            }
+                                            if missing_exe
+                                                && ui
+                                                    .add_sized(
+                                                        Vec2::new(60.0, 28.0),
+                                                        theme::outline_button(
+                                                            t.quest_pick_exe_btn,
+                                                            theme::BADGE_AMBER_TEXT,
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                let aid = quest
+                                                    .play_task
+                                                    .as_ref()
+                                                    .filter(|p| !p.app_id.is_empty())
+                                                    .map(|p| p.app_id.clone())
+                                                    .unwrap_or_else(|| quest.app_id.clone());
+                                                quest_to_pick_exe =
+                                                    Some((quest.game_title.clone(), aid));
+                                            }
                                         }
                                     });
                                 });
@@ -1798,17 +2021,28 @@ impl GameFarmerApp {
             });
         self.quests_scroll_y = scroll_out.state.offset.y;
 
+        if dismiss_rewards_banner {
+            self.quest_rewards_banner = None;
+        }
         if should_stop {
             self.stop_farming();
         }
         if let Some(qid) = quest_to_enroll {
             self.accept_discord_quest(qid, ui.ctx().clone());
         }
-        if launch_all_videos {
-            self.launch_all_video_quests(ui.ctx().clone());
+        if launch_all_quests {
+            self.launch_all_quests(ui.ctx().clone());
+        }
+        if let Some((title, aid)) = quest_to_pick_exe {
+            self.open_add_game_modal_prefilled(title, aid);
         }
         if let Some((q, run_video)) = quest_to_launch {
             self.launch_discord_quest(q, run_video, ui.ctx().clone());
+        }
+        if let Some(link) = open_discord_link {
+            if let Err(err) = anti_pause::open_discord_deep_link(&link) {
+                self.add_log(&err);
+            }
         }
     }
 
@@ -1913,6 +2147,30 @@ impl GameFarmerApp {
                         &mut self.minimize_to_tray,
                         RichText::new(t.minimize_to_tray).size(11.5).color(theme::TEXT_PRIMARY),
                     );
+                    ui.add_space(4.0);
+                    let mut autostart_checked = self.windows_autostart;
+                    if ui
+                        .checkbox(
+                            &mut autostart_checked,
+                            RichText::new(t.autostart_windows).size(11.5).color(theme::TEXT_PRIMARY),
+                        )
+                        .changed()
+                    {
+                        match crate::set_windows_autostart_enabled(autostart_checked) {
+                            Ok(()) => {
+                                self.windows_autostart = autostart_checked;
+                                self.add_log(if autostart_checked {
+                                    t.log_autostart_on
+                                } else {
+                                    t.log_autostart_off
+                                });
+                            }
+                            Err(e) => {
+                                self.windows_autostart = crate::is_windows_autostart_enabled();
+                                self.add_log(&t.log_autostart_err.replace("{1}", &e));
+                            }
+                        }
+                    }
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(t.settings_parallax_title.to_uppercase())
@@ -2985,7 +3243,6 @@ impl GameFarmerApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn render_game_grid_card(
     ui: &mut egui::Ui,

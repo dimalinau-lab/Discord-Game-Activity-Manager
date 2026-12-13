@@ -697,12 +697,11 @@ pub fn handle_legacy_temp_updater_bootstrap(dummy_bytes: &[u8]) -> bool {
             if norm.is_empty() || !seen.insert(norm) {
                 continue;
             }
-            if dir.join("discord-game-farmer.exe").exists() {
-                if install_binary_to_dir(&current_exe, &dir, dummy_bytes).is_ok()
-                    && updated_exe.is_none()
-                {
-                    updated_exe = Some(dir.join("discord-game-farmer.exe"));
-                }
+            if dir.join("discord-game-farmer.exe").exists()
+                && install_binary_to_dir(&current_exe, &dir, dummy_bytes).is_ok()
+                && updated_exe.is_none()
+            {
+                updated_exe = Some(dir.join("discord-game-farmer.exe"));
             }
         }
 

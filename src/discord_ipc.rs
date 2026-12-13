@@ -61,6 +61,10 @@ enum IpcCommand {
         pid: Option<u32>,
     },
     Clear,
+    ClearIf {
+        pid: Option<u32>,
+        app_id: String,
+    },
     ClearAndAck(SyncSender<()>),
 }
 
@@ -75,6 +79,7 @@ pub struct DiscordIpc {
 struct IpcWorker {
     pipe: Option<File>,
     current_app_id: Option<String>,
+    current_pid: Option<u32>,
     status: Arc<Mutex<IpcStatus>>,
 }
 
@@ -87,6 +92,7 @@ impl DiscordIpc {
             let mut worker = IpcWorker {
                 pipe: None,
                 current_app_id: None,
+                current_pid: None,
                 status: worker_status,
             };
             while let Ok(mut cmd) = rx.recv() {
@@ -112,6 +118,16 @@ impl DiscordIpc {
                         pid,
                     } => worker.ensure_connected(&app_id, &details, &state, pid),
                     IpcCommand::Clear => worker.clear_activity(),
+                    IpcCommand::ClearIf { pid, app_id } => {
+                        if should_clear_session(
+                            worker.current_pid,
+                            worker.current_app_id.as_deref(),
+                            pid,
+                            &app_id,
+                        ) {
+                            worker.clear_activity();
+                        }
+                    }
                     IpcCommand::ClearAndAck(ack) => {
                         worker.clear_activity();
                         let _ = ack.send(());
@@ -158,6 +174,13 @@ impl DiscordIpc {
 
     pub fn clear_activity(&mut self) {
         let _ = self.tx.send(IpcCommand::Clear);
+    }
+
+    pub fn clear_activity_for(&mut self, pid: Option<u32>, app_id: &str) {
+        let _ = self.tx.send(IpcCommand::ClearIf {
+            pid,
+            app_id: app_id.to_string(),
+        });
     }
 
     pub fn clear_activity_and_wait(&self, timeout: Duration) {
@@ -222,10 +245,10 @@ impl IpcWorker {
             return;
         }
 
-        if self.current_app_id.as_deref() != Some(app_id) || self.pipe.is_none() {
-            if !self.connect(app_id) {
-                return;
-            }
+        if (self.current_app_id.as_deref() != Some(app_id) || self.pipe.is_none())
+            && !self.connect(app_id)
+        {
+            return;
         }
 
         if let Some(ref mut pipe) = self.pipe {
@@ -235,6 +258,7 @@ impl IpcWorker {
                 .unwrap_or(0);
 
             let process_pid = pid.unwrap_or_else(std::process::id);
+            self.current_pid = Some(process_pid);
 
             let payload = json!({
                 "cmd": "SET_ACTIVITY",
@@ -298,11 +322,24 @@ impl IpcWorker {
     fn disconnect(&mut self) {
         self.pipe = None;
         self.current_app_id = None;
+        self.current_pid = None;
         if let Ok(mut st) = self.status.lock() {
             st.connected = false;
             st.pipe_index = None;
         }
     }
+}
+
+fn should_clear_session(
+    active_pid: Option<u32>,
+    active_app_id: Option<&str>,
+    target_pid: Option<u32>,
+    target_app_id: &str,
+) -> bool {
+    if let Some(pid) = target_pid {
+        return active_pid == Some(pid);
+    }
+    !target_app_id.is_empty() && active_app_id == Some(target_app_id)
 }
 
 #[cfg(test)]
@@ -315,6 +352,15 @@ mod tests {
         assert_eq!(parse_ipc_pipe_name("discord-ipc-9"), Some(9));
         assert_eq!(parse_ipc_pipe_name("discord-ipc-10"), None);
         assert_eq!(parse_ipc_pipe_name("other-pipe"), None);
+    }
+
+    #[test]
+    fn conditional_clear_does_not_wipe_newer_session() {
+        assert!(should_clear_session(Some(101), Some("app1"), Some(101), "app1"));
+        assert!(!should_clear_session(Some(202), Some("app2"), Some(101), "app1"));
+        assert!(!should_clear_session(Some(202), Some("app1"), Some(101), "app1"));
+        assert!(should_clear_session(Some(101), Some("app1"), None, "app1"));
+        assert!(!should_clear_session(Some(101), Some("app2"), None, "app1"));
     }
 }
 

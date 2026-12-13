@@ -31,12 +31,35 @@ fn map_tray_icon_event(event: &TrayIconEvent) -> Option<TrayAction> {
     }
 }
 
+#[derive(Clone)]
+pub struct TrayNotifier {
+    pending_balloon: Arc<Mutex<Option<(String, String)>>>,
+    #[cfg(windows)]
+    tray_hwnd: isize,
+}
+
+impl TrayNotifier {
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if let Ok(mut pending) = self.pending_balloon.lock() {
+            *pending = Some((title.to_string(), body.to_string()));
+        }
+        #[cfg(windows)]
+        if self.tray_hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+            unsafe {
+                PostMessageW(self.tray_hwnd, WM_NULL, 0, 0);
+            }
+        }
+    }
+}
+
 pub struct TrayManager {
     action_rx: mpsc::Receiver<TrayAction>,
     pending_tooltip: Arc<Mutex<Option<String>>>,
     last_tooltip: Mutex<String>,
     pending_language: Arc<Mutex<Option<crate::Language>>>,
     last_language: Mutex<crate::Language>,
+    pending_balloon: Arc<Mutex<Option<(String, String)>>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
     tray_hwnd: isize,
@@ -56,6 +79,7 @@ impl TrayManager {
         let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
         let pending_tooltip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_language: Arc<Mutex<Option<crate::Language>>> = Arc::new(Mutex::new(None));
+        let pending_balloon: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let hidden_quit = Arc::new(AtomicBool::new(false));
 
@@ -64,6 +88,7 @@ impl TrayManager {
         let rgba = icon_rgba.to_vec();
         let pending_tip_clone = Arc::clone(&pending_tooltip);
         let pending_lang_clone = Arc::clone(&pending_language);
+        let pending_balloon_clone = Arc::clone(&pending_balloon);
         let shutdown_clone = Arc::clone(&shutdown);
         let hidden_quit_clone = Arc::clone(&hidden_quit);
 
@@ -174,8 +199,27 @@ impl TrayManager {
 
                 #[cfg(windows)]
                 {
+                    use windows_sys::Win32::UI::Shell::{
+                        Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD,
+                        NIM_DELETE, NOTIFYICONDATAW,
+                    };
                     use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+                        DispatchMessageW, GetMessageW, LoadIconW, TranslateMessage,
+                        IDI_INFORMATION, MSG,
+                    };
+
+                    const BALLOON_UID: u32 = 9001;
+                    let mut balloon_active = false;
+                    let copy_utf16 = |dst: &mut [u16], src: &str| {
+                        let mut i = 0usize;
+                        for u in src.encode_utf16() {
+                            if i + 1 >= dst.len() {
+                                break;
+                            }
+                            dst[i] = u;
+                            i += 1;
+                        }
+                        dst[i] = 0;
                     };
 
                     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -203,6 +247,36 @@ impl TrayManager {
                                 stop_item.set_text(tl.tray_stop);
                                 quit_item.set_text(tl.tray_quit);
                             }
+                        }
+                        if let Ok(mut pending_b) = pending_balloon_clone.lock() {
+                            if let Some((title, body)) = pending_b.take() {
+                                unsafe {
+                                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                                    nid.hWnd = tray_hwnd as _;
+                                    nid.uID = BALLOON_UID;
+                                    if balloon_active {
+                                        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                                    }
+                                    nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
+                                    nid.hIcon = LoadIconW(0, IDI_INFORMATION);
+                                    nid.dwInfoFlags = NIIF_INFO;
+                                    copy_utf16(&mut nid.szTip, "Discord Game Activity Manager");
+                                    copy_utf16(&mut nid.szInfoTitle, &title);
+                                    copy_utf16(&mut nid.szInfo, &body);
+                                    balloon_active = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+                                }
+                            }
+                        }
+                    }
+
+                    if balloon_active {
+                        unsafe {
+                            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                            nid.hWnd = tray_hwnd as _;
+                            nid.uID = BALLOON_UID;
+                            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                         }
                     }
                 }
@@ -244,11 +318,20 @@ impl TrayManager {
             last_tooltip: Mutex::new("Discord Game Activity Manager".to_string()),
             pending_language,
             last_language: Mutex::new(initial_lang),
+            pending_balloon,
             shutdown,
             #[cfg(windows)]
             tray_hwnd,
             thread: Some(handle),
         })
+    }
+
+    pub fn notifier(&self) -> TrayNotifier {
+        TrayNotifier {
+            pending_balloon: Arc::clone(&self.pending_balloon),
+            #[cfg(windows)]
+            tray_hwnd: self.tray_hwnd,
+        }
     }
 
     pub fn set_language(&self, lang: crate::Language) {

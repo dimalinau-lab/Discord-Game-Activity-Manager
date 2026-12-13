@@ -345,11 +345,20 @@ pub enum QuestTaskKind {
     PlayDesktop,
     PlayActivity,
     StreamDesktop,
+    AchievementActivity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestProgressUnit {
+    VideoSeconds,
+    PlayMinutes,
+    Steps,
 }
 
 #[derive(Debug, Clone)]
 pub struct QuestTaskOption {
     pub kind: QuestTaskKind,
+    pub task_key: String,
     pub target_seconds: u64,
     pub current_seconds: u64,
     pub app_id: String,
@@ -364,6 +373,8 @@ pub struct DiscordQuestItem {
     pub reward_name: String,
     pub video_task: Option<QuestTaskOption>,
     pub play_task: Option<QuestTaskOption>,
+    pub achievement_task: Option<QuestTaskOption>,
+    pub task_description: Option<String>,
     pub other_task_label: Option<String>,
     pub enrolled: bool,
     pub completed: bool,
@@ -379,19 +390,60 @@ impl DiscordQuestItem {
         self.play_task.is_some()
     }
 
-    pub fn primary_progress(&self) -> (u64, u64, bool) {
+    pub fn has_runnable_play(&self) -> bool {
+        self.play_task
+            .as_ref()
+            .is_some_and(|pt| pt.kind != QuestTaskKind::StreamDesktop)
+    }
+
+    pub fn is_achievement(&self) -> bool {
+        self.achievement_task.is_some()
+    }
+
+    pub fn is_achievement_only(&self) -> bool {
+        !self.has_video() && !self.has_runnable_play() && self.is_achievement()
+    }
+
+    pub fn is_stream_only(&self) -> bool {
+        !self.has_video()
+            && self
+                .play_task
+                .as_ref()
+                .is_some_and(|pt| pt.kind == QuestTaskKind::StreamDesktop)
+    }
+
+    pub fn primary_progress(&self) -> (u64, u64, QuestProgressUnit) {
         if let Some(ref vt) = self.video_task {
             if self.play_task.is_none() || vt.current_seconds > 0 || self.completed {
-                return (vt.current_seconds, vt.target_seconds.max(1), true);
+                return (
+                    vt.current_seconds,
+                    vt.target_seconds.max(1),
+                    QuestProgressUnit::VideoSeconds,
+                );
             }
         }
         if let Some(ref pt) = self.play_task {
-            return (pt.current_seconds, pt.target_seconds.max(1), false);
+            return (
+                pt.current_seconds,
+                pt.target_seconds.max(1),
+                QuestProgressUnit::PlayMinutes,
+            );
         }
         if let Some(ref vt) = self.video_task {
-            return (vt.current_seconds, vt.target_seconds.max(1), true);
+            return (
+                vt.current_seconds,
+                vt.target_seconds.max(1),
+                QuestProgressUnit::VideoSeconds,
+            );
         }
-        (0, 1, false)
+        if let Some(ref at) = self.achievement_task {
+            return (
+                at.current_seconds,
+                at.target_seconds.max(1),
+                QuestProgressUnit::Steps,
+            );
+        }
+        (0, 1, QuestProgressUnit::Steps)
     }
 }
 
@@ -412,7 +464,15 @@ pub enum QuestsSyncEvent {
         current_seconds: u64,
         completed: bool,
     },
-    BatchVideoFinished,
+    ActiveQuestChanged {
+        quest_id: Option<String>,
+        active_label: Option<String>,
+    },
+    AllQuestsFinished {
+        completed_quests: Vec<String>,
+        skipped_quests: Vec<(String, String)>,
+        stopped_early: bool,
+    },
     DurationHint {
         needed_minutes: u32,
     },
@@ -470,6 +530,7 @@ fn build_task_option_from_entry(
     let app_id = task_app_id(task, fallback_app_id);
     QuestTaskOption {
         kind,
+        task_key: key.to_string(),
         target_seconds,
         current_seconds,
         app_id,
@@ -553,6 +614,55 @@ fn find_play_task_option(
     None
 }
 
+fn find_achievement_task_option(
+    tasks: &Value,
+    fallback_app_id: &str,
+    user_status: Option<&Value>,
+) -> Option<(QuestTaskOption, Option<String>)> {
+    let map = tasks.as_object()?;
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    // Сначала точный ключ ACHIEVEMENT_IN_ACTIVITY, затем любые achievement-ключи
+    let matched_key = keys
+        .iter()
+        .copied()
+        .find(|k| k.as_str() == "ACHIEVEMENT_IN_ACTIVITY")
+        .or_else(|| {
+            keys.iter().copied().find(|k| {
+                let task = &map[*k];
+                let type_str = task.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                k.contains("ACHIEVEMENT") || type_str.contains("ACHIEVEMENT")
+            })
+        })?;
+
+    let task = &map[matched_key];
+    let target = task
+        .get("target")
+        .and_then(json_u64_flex)
+        .unwrap_or(1)
+        .max(1);
+    let current = task_progress_seconds(user_status, matched_key);
+    let app_id = task_app_id(task, fallback_app_id);
+    let desc = task
+        .get("messages")
+        .and_then(|m| m.get("task_description"))
+        .and_then(|d| d.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    Some((
+        QuestTaskOption {
+            kind: QuestTaskKind::AchievementActivity,
+            task_key: matched_key.clone(),
+            target_seconds: target,
+            current_seconds: current,
+            app_id,
+        },
+        desc,
+    ))
+}
+
 fn format_other_task_label(raw_key: &str) -> String {
     match raw_key {
         "PLAY_ON_XBOX" => "XBOX".to_string(),
@@ -606,6 +716,11 @@ fn parse_single_quest_object(q: &Value) -> Option<DiscordQuestItem> {
 
     let video_task = find_video_task_option(tasks, &fallback_app_id, user_status);
     let play_task = find_play_task_option(tasks, &fallback_app_id, user_status);
+    let (achievement_task, task_description) =
+        match find_achievement_task_option(tasks, &fallback_app_id, user_status) {
+            Some((opt, desc)) => (Some(opt), desc),
+            None => (None, None),
+        };
 
     let other_task_label = if video_task.is_none() && play_task.is_none() {
         tasks
@@ -626,6 +741,12 @@ fn parse_single_quest_object(q: &Value) -> Option<DiscordQuestItem> {
         .filter(|id| !id.is_empty())
         .or_else(|| {
             video_task
+                .as_ref()
+                .map(|t| t.app_id.clone())
+                .filter(|id| !id.is_empty())
+        })
+        .or_else(|| {
+            achievement_task
                 .as_ref()
                 .map(|t| t.app_id.clone())
                 .filter(|id| !id.is_empty())
@@ -674,6 +795,8 @@ fn parse_single_quest_object(q: &Value) -> Option<DiscordQuestItem> {
         reward_name,
         video_task,
         play_task,
+        achievement_task,
+        task_description,
         other_task_label,
         enrolled,
         completed,
@@ -930,15 +1053,15 @@ fn run_video_quest_loop(
     status_sender: &Sender<String>,
     event_sender: &Sender<QuestsSyncEvent>,
     ctx: &egui::Context,
-) {
+) -> Result<bool, String> {
     let Some(ref vtask) = quest.video_task else {
-        return;
+        return Err("missing video task".to_string());
     };
     let target = vtask.target_seconds.max(1);
     let start_secs = vtask.current_seconds.min(target);
     let mut cur_secs = start_secs;
     if cur_secs >= target {
-        return;
+        return Ok(true);
     }
 
     let watch_started = std::time::Instant::now();
@@ -950,6 +1073,7 @@ fn run_video_quest_loop(
     ));
     ctx.request_repaint();
 
+    let mut consecutive_errors = 0u32;
     while !stop_signal.load(Ordering::Relaxed) && cur_secs < target {
         let remaining = target.saturating_sub(cur_secs);
         // Умеренное ускорение ~1.25x: шаг 8–10 сек раз в ~6.4–8 сек с буфером +6 сек
@@ -964,7 +1088,7 @@ fn run_video_quest_loop(
         };
 
         if !sleep_interruptible(stop_signal, wait_ms) {
-            break;
+            return Ok(false);
         }
 
         let desired_ts = compute_video_desired_ts(
@@ -982,6 +1106,7 @@ fn run_video_quest_loop(
 
         match send_video_progress(token, &quest.quest_id, desired_ts) {
             Ok((server_val, completed)) => {
+                consecutive_errors = 0;
                 cur_secs = if server_val > 0 {
                     server_val.min(target)
                 } else {
@@ -1002,17 +1127,22 @@ fn run_video_quest_loop(
                 ctx.request_repaint();
                 if is_done {
                     let _ = status_sender.send(format!("{} — 100%", quest.quest_name));
-                    break;
+                    return Ok(true);
                 }
             }
             Err(e) => {
+                consecutive_errors += 1;
                 let _ = status_sender.send(format!("Video progress error: {}", e));
+                if consecutive_errors >= 5 {
+                    return Err(e);
+                }
                 if !sleep_interruptible(stop_signal, 4000) {
-                    break;
+                    return Ok(false);
                 }
             }
         }
     }
+    Ok(cur_secs >= target)
 }
 
 pub fn spawn_video_quest_worker(
@@ -1024,54 +1154,408 @@ pub fn spawn_video_quest_worker(
     ctx: egui::Context,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        run_video_quest_loop(&token, &quest, &stop_signal, &status_sender, &event_sender, &ctx);
+        let _ = run_video_quest_loop(&token, &quest, &stop_signal, &status_sender, &event_sender, &ctx);
     })
 }
 
-pub fn spawn_all_video_quests_worker(
-    token: String,
-    quests: Vec<DiscordQuestItem>,
-    stop_signal: Arc<AtomicBool>,
-    status_sender: Sender<String>,
-    event_sender: Sender<QuestsSyncEvent>,
-    ctx: egui::Context,
-) -> thread::JoinHandle<()> {
+#[derive(Debug, Clone)]
+pub struct PlayQuestLaunchSpec {
+    pub game_name: String,
+    pub exe_name: String,
+    pub app_id: String,
+    pub stub_path: Option<PathBuf>,
+    pub icon_png_path: Option<PathBuf>,
+    pub icon_bg: String,
+    pub icon_fg: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AllQuestPlanItem {
+    pub quest: DiscordQuestItem,
+    pub play_spec: Option<PlayQuestLaunchSpec>,
+}
+
+pub struct AllQuestsBatchConfig {
+    pub token: String,
+    pub plan: Vec<AllQuestPlanItem>,
+    pub initial_skipped: Vec<(String, String)>,
+    pub stop_signal: Arc<AtomicBool>,
+    pub status_sender: Sender<String>,
+    pub event_sender: Sender<QuestsSyncEvent>,
+    pub discord_ipc: crate::discord_ipc::DiscordIpc,
+    pub job_handle_raw: isize,
+    pub main_hwnd: isize,
+    pub tray_notifier: Option<crate::tray::TrayNotifier>,
+    pub tray_notify_title: String,
+    pub tray_notify_body_template: String,
+    pub stall_skip_reason: String,
+    pub achievement_skip_reason: String,
+    pub ctx: egui::Context,
+}
+
+const MAX_STALLED_PLAY_HEARTBEATS: u32 = 4;
+
+fn next_stalled_heartbeats(prev_secs: u64, new_secs: u64, current_stalled: u32) -> u32 {
+    if new_secs > prev_secs {
+        0
+    } else {
+        current_stalled.saturating_add(1)
+    }
+}
+
+enum PlayQuestOutcome {
+    Completed,
+    Skipped(String),
+    Stopped,
+}
+
+struct StubChildGuard {
+    child: Option<std::process::Child>,
+    child_pid: Option<u32>,
+    app_id: String,
+    ipc: crate::discord_ipc::DiscordIpc,
+}
+
+impl Drop for StubChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.ipc.clear_activity_for(self.child_pid, &self.app_id);
+    }
+}
+
+fn spawn_play_quest_stub(
+    spec: &PlayQuestLaunchSpec,
+    job_handle_raw: isize,
+    status_sender: &Sender<String>,
+) -> Option<std::process::Child> {
+    let stub_path = spec.stub_path.as_ref()?;
+    let mut cmd = std::process::Command::new(stub_path);
+    if let Some(parent) = stub_path.parent() {
+        cmd.current_dir(parent);
+    }
+    if let Some(ref png_path) = spec.icon_png_path {
+        cmd.env("DGF_ICON_PNG", png_path);
+    }
+    cmd.env("DGF_ICON_BG", &spec.icon_bg);
+    cmd.env("DGF_ICON_FG", &spec.icon_fg);
+    cmd.arg(&spec.game_name);
+
+    match cmd.spawn() {
+        Ok(child) => {
+            #[cfg(windows)]
+            if job_handle_raw != 0 {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+                unsafe {
+                    AssignProcessToJobObject(job_handle_raw as _, child.as_raw_handle() as _);
+                }
+            }
+            let _ = job_handle_raw;
+            Some(child)
+        }
+        Err(e) => {
+            let _ = status_sender.send(format!("Stub launch error ({}): {}", spec.exe_name, e));
+            None
+        }
+    }
+}
+
+fn run_play_quest_loop(
+    token: &str,
+    quest: &DiscordQuestItem,
+    spec: &PlayQuestLaunchSpec,
+    cfg: &mut AllQuestsBatchConfig,
+) -> PlayQuestOutcome {
+    let Some(ref ptask) = quest.play_task else {
+        return PlayQuestOutcome::Skipped("missing play task".to_string());
+    };
+
+    let child = spawn_play_quest_stub(spec, cfg.job_handle_raw, &cfg.status_sender);
+    let child_pid = child.as_ref().map(|c| c.id());
+    let _guard = StubChildGuard {
+        child,
+        child_pid,
+        app_id: spec.app_id.clone(),
+        ipc: cfg.discord_ipc.clone(),
+    };
+
+    if !spec.app_id.is_empty() {
+        cfg.discord_ipc
+            .set_activity(&spec.app_id, &spec.game_name, "In Game", child_pid);
+    }
+
+    if !sleep_interruptible(&cfg.stop_signal, 2000) {
+        return PlayQuestOutcome::Stopped;
+    }
+
+    let enrolled_q = get_enrolled_quest(token, &spec.app_id, &spec.game_name).unwrap_or_else(|| {
+        EnrolledQuest {
+            quest_id: quest.quest_id.clone(),
+            quest_name: quest.quest_name.clone(),
+            app_id: spec.app_id.clone(),
+            task_key: ptask.task_key.clone(),
+            target_seconds: ptask.target_seconds.max(1),
+            current_seconds: ptask.current_seconds,
+            completed: false,
+        }
+    });
+
+    if enrolled_q.completed {
+        let _ = cfg.event_sender.send(QuestsSyncEvent::ProgressUpdated {
+            quest_id: enrolled_q.quest_id.clone(),
+            task_kind: ptask.kind,
+            current_seconds: enrolled_q.target_seconds,
+            completed: true,
+        });
+        cfg.ctx.request_repaint();
+        return PlayQuestOutcome::Completed;
+    }
+
+    let target = enrolled_q.target_seconds.max(1);
+    let mut cur_secs = enrolled_q.current_seconds.min(target);
+    let rem_secs = target.saturating_sub(cur_secs);
+    let hard_timeout = Duration::from_secs(rem_secs + 600);
+    let loop_started = std::time::Instant::now();
+    let mut consecutive_errors = 0u32;
+    let mut stalled_heartbeats = 0u32;
+
+    let init_pct = ((cur_secs * 100) / target).min(100);
+    let _ = cfg.status_sender.send(format!(
+        "🎯 '{}': {}/{}s ({}%)",
+        quest.quest_name, cur_secs, target, init_pct
+    ));
+    cfg.ctx.request_repaint();
+
+    while !cfg.stop_signal.load(Ordering::Relaxed) && cur_secs < target {
+        for sec in 0..30 {
+            if cfg.stop_signal.load(Ordering::Relaxed) {
+                return PlayQuestOutcome::Stopped;
+            }
+            if sec == 15 && !spec.app_id.is_empty() {
+                cfg.discord_ipc
+                    .ensure_activity(&spec.app_id, &spec.game_name, "In Game", child_pid);
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        if cfg.stop_signal.load(Ordering::Relaxed) {
+            return PlayQuestOutcome::Stopped;
+        }
+        if loop_started.elapsed() > hard_timeout {
+            return PlayQuestOutcome::Skipped("timeout".to_string());
+        }
+
+        match send_heartbeat(
+            token,
+            &enrolled_q.quest_id,
+            &enrolled_q.app_id,
+            &enrolled_q.task_key,
+            false,
+        ) {
+            Ok(val) => {
+                consecutive_errors = 0;
+                let prev_secs = cur_secs;
+                cur_secs = val.min(target);
+                stalled_heartbeats = next_stalled_heartbeats(prev_secs, cur_secs, stalled_heartbeats);
+                let pct = ((cur_secs * 100) / target).min(100);
+                let _ = cfg.status_sender.send(format!(
+                    "🎯 '{}': {}/{}s ({}%)",
+                    quest.quest_name, cur_secs, target, pct
+                ));
+                let is_done = cur_secs >= target;
+                let _ = cfg.event_sender.send(QuestsSyncEvent::ProgressUpdated {
+                    quest_id: enrolled_q.quest_id.clone(),
+                    task_kind: ptask.kind,
+                    current_seconds: cur_secs,
+                    completed: is_done,
+                });
+                cfg.ctx.request_repaint();
+
+                if is_done {
+                    let _ = send_heartbeat(
+                        token,
+                        &enrolled_q.quest_id,
+                        &enrolled_q.app_id,
+                        &enrolled_q.task_key,
+                        true,
+                    );
+                    let _ = cfg
+                        .status_sender
+                        .send(format!("✨ '{}' — 100%", quest.quest_name));
+                    return PlayQuestOutcome::Completed;
+                }
+                if stalled_heartbeats >= MAX_STALLED_PLAY_HEARTBEATS {
+                    return PlayQuestOutcome::Skipped(cfg.stall_skip_reason.clone());
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                let _ = cfg
+                    .status_sender
+                    .send(format!("Discord API error ({}): {}", quest.quest_name, e));
+                if consecutive_errors >= 5 {
+                    return PlayQuestOutcome::Skipped(e);
+                }
+                if !sleep_interruptible(&cfg.stop_signal, 5000) {
+                    return PlayQuestOutcome::Stopped;
+                }
+            }
+        }
+    }
+
+    if cfg.stop_signal.load(Ordering::Relaxed) {
+        PlayQuestOutcome::Stopped
+    } else {
+        PlayQuestOutcome::Completed
+    }
+}
+
+pub fn spawn_all_quests_worker(mut cfg: AllQuestsBatchConfig) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let token = cfg.token.clone();
+        let mut completed_quests: Vec<String> = Vec::new();
+        let mut skipped_quests: Vec<(String, String)> = cfg.initial_skipped.clone();
         let mut ran_any = false;
-        for mut quest in quests {
-            if stop_signal.load(Ordering::Relaxed) {
+        let mut stopped_early = false;
+
+        for mut item in cfg.plan.clone() {
+            if cfg.stop_signal.load(Ordering::Relaxed) {
+                stopped_early = true;
                 break;
             }
-            if quest.completed || quest.video_task.is_none() {
+            if item.quest.completed {
                 continue;
             }
-            if ran_any && !sleep_interruptible(&stop_signal, jitter_ms(3000, 3000)) {
+            if ran_any && !sleep_interruptible(&cfg.stop_signal, jitter_ms(3000, 2500)) {
+                stopped_early = true;
                 break;
             }
-            if !quest.enrolled {
-                let enroll_res = enroll_quest(&token, &quest.quest_id);
+
+            let active_label = item
+                .play_spec
+                .as_ref()
+                .map(|s| {
+                    if s.exe_name.is_empty() {
+                        s.game_name.clone()
+                    } else {
+                        s.exe_name.clone()
+                    }
+                });
+            let _ = cfg.event_sender.send(QuestsSyncEvent::ActiveQuestChanged {
+                quest_id: Some(item.quest.quest_id.clone()),
+                active_label,
+            });
+            cfg.ctx.request_repaint();
+
+            if !item.quest.enrolled {
+                let enroll_res = enroll_quest(&cfg.token, &item.quest.quest_id);
                 let enrolled_at = Utc::now().timestamp();
-                let ok = enroll_res.is_ok();
-                let _ = event_sender.send(QuestsSyncEvent::Enrolled {
-                    quest_id: quest.quest_id.clone(),
+                let err_msg = enroll_res.as_ref().err().cloned();
+                let _ = cfg.event_sender.send(QuestsSyncEvent::Enrolled {
+                    quest_id: item.quest.quest_id.clone(),
                     enrolled_at_unix: enrolled_at,
                     result: enroll_res,
                 });
-                ctx.request_repaint();
-                if !ok {
+                cfg.ctx.request_repaint();
+                if let Some(err) = err_msg {
+                    let _ = cfg.status_sender.send(format!(
+                        "⚠️ Skip '{}': enroll error: {}",
+                        item.quest.quest_name, err
+                    ));
+                    skipped_quests.push((item.quest.quest_name.clone(), err));
                     continue;
                 }
-                quest.enrolled = true;
-                quest.enrolled_at_unix = Some(enrolled_at);
-                if !sleep_interruptible(&stop_signal, jitter_ms(1500, 1500)) {
+                item.quest.enrolled = true;
+                item.quest.enrolled_at_unix = Some(enrolled_at);
+                if !sleep_interruptible(&cfg.stop_signal, jitter_ms(1500, 1500)) {
+                    stopped_early = true;
                     break;
                 }
             }
+
             ran_any = true;
-            run_video_quest_loop(&token, &quest, &stop_signal, &status_sender, &event_sender, &ctx);
+            if let Some(ref spec) = item.play_spec {
+                match run_play_quest_loop(&token, &item.quest, spec, &mut cfg) {
+                    PlayQuestOutcome::Completed => {
+                        completed_quests.push(item.quest.quest_name.clone());
+                    }
+                    PlayQuestOutcome::Skipped(reason) => {
+                        let _ = cfg.status_sender.send(format!(
+                            "⚠️ Skip '{}': {}",
+                            item.quest.quest_name, reason
+                        ));
+                        skipped_quests.push((item.quest.quest_name.clone(), reason));
+                    }
+                    PlayQuestOutcome::Stopped => {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+            } else if item.quest.video_task.is_some() {
+                match run_video_quest_loop(
+                    &cfg.token,
+                    &item.quest,
+                    &cfg.stop_signal,
+                    &cfg.status_sender,
+                    &cfg.event_sender,
+                    &cfg.ctx,
+                ) {
+                    Ok(true) => {
+                        completed_quests.push(item.quest.quest_name.clone());
+                    }
+                    Ok(false) => {
+                        if cfg.stop_signal.load(Ordering::Relaxed) {
+                            stopped_early = true;
+                            break;
+                        }
+                        skipped_quests.push((item.quest.quest_name.clone(), "incomplete".to_string()));
+                    }
+                    Err(reason) => {
+                        let _ = cfg.status_sender.send(format!(
+                            "⚠️ Skip '{}': {}",
+                            item.quest.quest_name, reason
+                        ));
+                        skipped_quests.push((item.quest.quest_name.clone(), reason));
+                    }
+                }
+            } else if item.quest.is_achievement_only() {
+                let _ = cfg.status_sender.send(format!(
+                    "ℹ️ '{}': {}",
+                    item.quest.quest_name, cfg.achievement_skip_reason
+                ));
+                skipped_quests.push((
+                    item.quest.quest_name.clone(),
+                    cfg.achievement_skip_reason.clone(),
+                ));
+            }
         }
-        let _ = event_sender.send(QuestsSyncEvent::BatchVideoFinished);
-        ctx.request_repaint();
+
+        if cfg.stop_signal.load(Ordering::Relaxed) {
+            stopped_early = true;
+        }
+
+        let _ = cfg.event_sender.send(QuestsSyncEvent::ActiveQuestChanged {
+            quest_id: None,
+            active_label: None,
+        });
+        let count = completed_quests.len();
+        let _ = cfg.event_sender.send(QuestsSyncEvent::AllQuestsFinished {
+            completed_quests,
+            skipped_quests,
+            stopped_early,
+        });
+
+        if !stopped_early && count > 0 && !crate::is_window_visible_and_unminimized(cfg.main_hwnd) {
+            if let Some(ref notifier) = cfg.tray_notifier {
+                let body = cfg
+                    .tray_notify_body_template
+                    .replace("{1}", &count.to_string());
+                notifier.show_balloon(&cfg.tray_notify_title, &body);
+            }
+        }
+        cfg.ctx.request_repaint();
     })
 }
 
@@ -1220,11 +1704,12 @@ pub fn get_enrolled_quest(token: &str, app_id: &str, game_name: &str) -> Option<
 
 /// Проверка, доступен ли квест для app_id, который еще не был принят в Discord
 pub fn get_unenrolled_quest_name(token: &str, app_id: &str, game_name: &str) -> Option<String> {
-    let resp = ureq::get("https://discord.com/api/v9/quests/@me")
-        .set("Authorization", token)
-        .set("User-Agent", DISCORD_USER_AGENT)
-        .call()
-        .ok()?;
+    let resp = apply_discord_headers(
+        ureq::get("https://discord.com/api/v9/quests/@me").timeout(Duration::from_secs(10)),
+        token,
+    )
+    .call()
+    .ok()?;
 
     let json: Value = resp.into_json().ok()?;
     let quests = json.get("quests")?.as_array()?;
@@ -1636,5 +2121,124 @@ mod tests {
         // Never exceeds target
         let capped = compute_video_desired_ts(25, 0, 10, 30.0, 60, 30);
         assert!((capped - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn play_task_option_preserves_exact_task_key() {
+        let payload = serde_json::json!({
+            "quests": [
+                {
+                    "id": "qv2",
+                    "config": {
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "messages": {"quest_name": "V2 Play Quest", "game_title": "TestGame"},
+                        "task_config_v2": {
+                            "tasks": {
+                                "PLAY_ON_DESKTOP_V2": {
+                                    "target": 900,
+                                    "applications": [{"id": "999111"}]
+                                }
+                            }
+                        }
+                    },
+                    "user_status": null
+                }
+            ]
+        });
+
+        let items = parse_quests_payload(&payload);
+        assert_eq!(items.len(), 1);
+        let pt = items[0].play_task.as_ref().unwrap();
+        assert_eq!(pt.kind, QuestTaskKind::PlayDesktop);
+        assert_eq!(pt.task_key, "PLAY_ON_DESKTOP_V2");
+        assert_eq!(pt.app_id, "999111");
+    }
+
+    #[test]
+    fn stall_counter_resets_on_progress_and_increments_without_progress() {
+        let s1 = next_stalled_heartbeats(0, 0, 0);
+        let s2 = next_stalled_heartbeats(0, 0, s1);
+        let s3 = next_stalled_heartbeats(0, 30, s2);
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2);
+        assert_eq!(s3, 0);
+    }
+
+    #[test]
+    fn stream_only_quest_is_not_runnable_play() {
+        let payload = serde_json::json!({
+            "quests": [
+                {
+                    "id": "q_stream",
+                    "config": {
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "messages": {"quest_name": "Stream Quest", "game_title": "TestGame"},
+                        "task_config_v2": {
+                            "tasks": {
+                                "STREAM_ON_DESKTOP": {"target": 900, "applications": [{"id": "42"}]}
+                            }
+                        }
+                    },
+                    "user_status": null
+                }
+            ]
+        });
+        let items = parse_quests_payload(&payload);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].has_play());
+        assert!(!items[0].has_runnable_play());
+        assert!(items[0].is_stream_only());
+    }
+
+    #[test]
+    fn parse_achievement_in_activity_extracts_steps_and_description() {
+        let payload = serde_json::json!({
+            "quests": [
+                {
+                    "id": "1579556455781244989",
+                    "config": {
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "application": {"id": "1557799582732124221", "name": "[Prod] Astronaut"},
+                        "messages": {
+                            "quest_name": "Audible's Exoplanet",
+                            "game_title": "Listen to 'Exoplanet' now on Audible"
+                        },
+                        "task_config_v2": {
+                            "tasks": {
+                                "ACHIEVEMENT_IN_ACTIVITY": {
+                                    "applications": [{"id": "1557799582732124221"}],
+                                    "event_name": "progress",
+                                    "messages": {
+                                        "task_description": "Send transmissions across time and collect 700 orbs!",
+                                        "task_title": "Astronaut"
+                                    },
+                                    "target": 4,
+                                    "type": "ACHIEVEMENT_IN_ACTIVITY"
+                                }
+                            }
+                        }
+                    },
+                    "user_status": {
+                        "enrolled_at": "2026-12-13T17:00:00Z",
+                        "completed_at": null,
+                        "progress": {
+                            "ACHIEVEMENT_IN_ACTIVITY": {"value": 2}
+                        }
+                    }
+                }
+            ]
+        });
+
+        let items = parse_quests_payload(&payload);
+        assert_eq!(items.len(), 1);
+        let q = &items[0];
+        assert!(q.is_achievement());
+        assert!(q.is_achievement_only());
+        assert_eq!(q.other_task_label.as_deref(), Some("ACHIEVEMENT"));
+        assert_eq!(
+            q.task_description.as_deref(),
+            Some("Send transmissions across time and collect 700 orbs!")
+        );
+        assert_eq!(q.primary_progress(), (2, 4, QuestProgressUnit::Steps));
     }
 }

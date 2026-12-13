@@ -570,6 +570,87 @@ pub fn restart_discord() -> Result<(), String> {
     }
 }
 
+/// Открывает `discord://` deep link напрямую в запущенном или установленном клиенте Discord, минуя браузер.
+pub fn open_discord_deep_link(deep_link: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Some((_, running_exe)) = detect_running_discord_process() {
+            if running_exe.exists() {
+                Command::new(&running_exe)
+                    .args(["--url", "--", deep_link])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось передать ссылку в {}: {}", running_exe.display(), e))?;
+                return Ok(());
+            }
+        }
+
+        let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let launchers = [
+            ("Discord", "Discord.exe"),
+            ("DiscordCanary", "DiscordCanary.exe"),
+            ("DiscordPTB", "DiscordPTB.exe"),
+            ("DiscordDevelopment", "DiscordDevelopment.exe"),
+        ];
+
+        for (folder, exe_name) in &launchers {
+            let root_launcher = PathBuf::from(&local_app_data).join(folder).join(exe_name);
+            if root_launcher.exists() {
+                Command::new(&root_launcher)
+                    .args(["--url", "--", deep_link])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить {}: {}", root_launcher.display(), e))?;
+                return Ok(());
+            }
+        }
+
+        for (folder, exe_name) in &launchers {
+            let channel_dir = PathBuf::from(&local_app_data).join(folder);
+            if let Some((_, phoenix_dir)) = find_latest_phoenix_version(&channel_dir) {
+                let direct_exe = phoenix_dir.join(exe_name);
+                if direct_exe.exists() {
+                    Command::new(&direct_exe)
+                        .args(["--url", "--", deep_link])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .map_err(|e| format!("Не удалось запустить {}: {}", direct_exe.display(), e))?;
+                    return Ok(());
+                }
+            }
+        }
+
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = deep_link.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Не найден клиент Discord для открытия {}", deep_link))
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = deep_link;
+        Err("Открытие ссылки Discord поддерживается только на Windows".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
