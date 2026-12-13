@@ -56,8 +56,12 @@
   - **Продвинутый Phoenix (Токен из браузера):** открывает пошаговую инструкцию со скриншотами, предупреждением о рисках, автоматической очисткой кавычек и проверкой через Discord API. Токен шифруется в `settings.json` через **Windows DPAPI** и скрывается точками в интерфейсе.
 - 🎯 **Вкладка «КВЕСТЫ» (Игры, Видео и Активности):**
   - Синхронизация квестов аккаунта из `/quests/@me` и промо-плейсментов `/quests/get-decisions`.
-  - Поддержка видео-квестов (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) с умеренным ускорением **~1.25x** (шаг `8–10 сек` каждые `~6.4–8.0 сек`, буфер `+6 сек` и паузы между квестами), игровых квестов и активностей (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`), а также отображение стрим/консольных квестов (`STREAM_ON_DESKTOP`, `XBOX`, `PS`, `ACHIEVEMENT`).
-  - Принятие квестов (`ПРИНЯТЬ КВЕСТ`), двойной выбор (`▶ ВИДЕО` / `▶ ИГРА`), быстрая привязка `.exe` прямо с карточки (`+ .EXE`), фильтры (`ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ`), скрытие выполненных и пакетный запуск **«▶ ПРОЙТИ ВСЕ КВЕСТЫ»** с баннером итогов/пропусков и уведомлением в трее.
+  - Поддержка видео-квестов (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) с умеренным ускорением **~1.25x** (шаг `8–10 сек` каждые `~6.4–8.0 сек`, буфер `+6 сек` и паузы `3–5.5 сек` между квестами), игровых квестов и активностей (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`).
+  - Безопасная поддержка **`ACHIEVEMENT_IN_ACTIVITY`**: точный прогресс по шагам (`0/4`, `0/5` вместо `0/1 мин`), подсказка `task_description` при наведении, принятие квеста и кнопка **«▶ В DISCORD»** для прямого запуска активности через клиент Discord (без авто-подмены OAuth2/`discordsays.com`).
+  - Отображение неподдерживаемых типов (`STREAM_ON_DESKTOP`, `PLAY_ON_XBOX`, `PLAY_ON_PLAYSTATION`) с бейджем `ТОЛЬКО DISCORD`.
+  - Принятие квестов (`ПРИНЯТЬ КВЕСТ`), двойной выбор (`▶ ВИДЕО` / `▶ ИГРА`), быстрая привязка `.exe` прямо с карточки (`+ .EXE`), фильтры (`ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ`), скрытие выполненных и пакетный запуск **«▶ ПРОЙТИ ВСЕ КВЕСТЫ»** с защитой от застоя (4 heartbeat без прогресса), баннером итогов/пропусков и balloon-уведомлением в трее.
+- 🔗 **Прямой запуск квестов в Discord Desktop:**
+  - Вместо открытия веб-браузера deep link `discord://-/quests/...` передаётся напрямую в запущенный или установленный клиент Discord (`--url -- discord://...`).
 - ➕ **Свои игры (`+ ИГРА`):** ручное добавление игр с подбором запущенного `.exe` процесса на ПК или автозаполнением по Discord App ID.
 - 🔄 **Бесшовное автообновление (In-Place Swap):**
   - Обновление исполняемого файла «на лету» без блокировок Windows (`ERROR_ACCESS_DENIED`).
@@ -85,7 +89,8 @@
 - Показывает активные, доступные и завершённые квесты вашего аккаунта Discord с наградами (`Orbs`, декорации и др.) и прогресс-барами (скрывается в безопасном режиме без токена).
 - **Фильтры:** `ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ` и переключатель `Скрыть выполненные`.
 - **Видео-квесты:** принятие и автоматическое воспроизведение прогресса в темпе `~1.25x` (`8–10 сек` каждые `~6.4–8.0 сек` с буфером `+6 сек`), а также кнопка **«▶ ПРОЙТИ ВСЕ КВЕСТЫ»** для последовательного прохождения всех доступных видео- и игровых квестов с детекцией застоя, баннером итогов и уведомлением в трее.
-- **Игровые квесты:** автоматический подбор `.exe`-заглушки из каталога (или быстрая привязка кнопкой `+ .EXE` прямо на карточке), запуск IPC активности и фоновый `heartbeat`. Если квест поддерживает оба варианта (`ВИДЕО` или `ИГРА`), на карточке доступны обе кнопки.
+- **Игровые квесты:** автоматический подбор `.exe`-заглушки из каталога (или быстрая привязка кнопкой `+ .EXE` прямо на карточке), запуск IPC активности и фоновый `heartbeat` каждые 30 сек. Если квест поддерживает оба варианта (`ВИДЕО` или `ИГРА`), на карточке доступны обе кнопки.
+- **Квесты `ACHIEVEMENT_IN_ACTIVITY`:** отображают реальное число шагов (`0/4`, `0/5`), условие при наведении, автоматически принимаются в пакетном режиме и открываются кнопкой **«▶ В DISCORD»** прямо в клиенте Discord для безопасного ручного прохождения.
 
 #### 4. Настройки (`⚙`)
 - Выбор языка интерфейса (включая меню трея), масштаба UI и 2.5D параллакс-фона (`Выкл` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Царица` / `Endfield · Kay`).
@@ -94,6 +99,33 @@
 - Включение/отключение защиты запущенных на ПК игр, сворачивания в трей и автозапуска с Windows (`--autostart`).
 - Включение/отключение анти-паузы видео (для старого Discord) и перезапуск Discord в один клик.
 - Проверка и установка обновлений с GitHub в один клик.
+
+---
+
+### ⚠️ Риски, безопасность и ограничения (подробный разбор по режимам)
+
+> [!WARNING]
+> Любая автоматизация пользовательского аккаунта Discord (отправка HTTP-запросов с токеном пользователя, ускоренная отправка прогресса квестов, модификация клиентских файлов) формально противоречит **Terms of Service (ToS)** и политике **Inauthentic Engagement** Discord. Используйте функции программы осознанно и выбирайте уровень риска под свои задачи.
+
+#### Матрица рисков по сценариям использования
+
+| Сценарий / Функция | Что делает программа технически | Уровень риска | Возможные последствия | Как минимизировать риск |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Безопасный режим (`Phoenix · Без вкладки «Квесты»`)** | Не читает токен, не отправляет запросы в Discord Quest HTTP API, удаляет сохранённый токен из `settings.json`. Использует только локальный IPC и `.exe`-заглушку. | **Минимальный** | Практически нулевой риск со стороны API; квесты засчитывает сам официальный клиент Discord. | Используйте этот режим по умолчанию, особенно на основном аккаунте: принимайте квесты и забирайте награды/капчу вручную в Discord. |
+| **2. «КАТАЛОГ» и «АВТОФАРМ» (Local IPC + `.exe`-заглушка)** | Подключается к локальному pipe `\\.\pipe\discord-ipc-0` (`SET_ACTIVITY`) и запускает процесс-заглушку `dummy_game.exe` с нужным именем `.exe`. | **Низкий** | Имитация присутствия игры (Rich Presence). Редкие санкции; возможен конфликт, если запущена реальная онлайн-игра с античитом с похожим процессом. | Включайте защиту «Игнорировать игры, запущенные на ПК»; не ставьте слишком частую ротацию (`5 мин` с большим пулом лучше, чем постоянные переключения каждые пару секунд) и выключайте перед запуском соревновательных игр с kernel-античитами. |
+| **3. Игровые квесты в Безопасном режиме (ручной `enroll` + заглушка)** | Вы сами нажимаете «Принять» в Discord, запускаете игру-заглушку здесь, а `heartbeat` шлёт сам клиент Discord. | **Низкий** | Discord видит локальный процесс-заглушку с нужным `.exe` именем и стандартную телеметрию клиента. | Запускайте по одному квесту на реальное требуемое время (обычно 15 мин), после завершения останавливайте процесс. |
+| **4. Классический режим (автоизвлечение токена из LevelDB)** | Читает зашифрованный локальный токен из `%APPDATA%\discord*\Local Storage\leveldb` (DPAPI + AES-GCM) и обращается к `/quests/@me`, `/enroll`, `/heartbeat`, `/video-progress`. | **Средний / Высокий** | Автоматизация через пользовательский токен (self-botting) запрещена ToS; возможны предупреждения, временная блокировка квестов (обычно ~14 дней) или ограничения аккаунта при аномальной активности. | Не используйте на критически важных аккаунтах; проверяйте частоту запросов; при работе только с обычными игровыми квестами переключайтесь в Безопасный режим. |
+| **5. Продвинутый Phoenix (ручной ввод токена из браузера)** | Хранит введённый токен в `settings.json` (зашифрованным через **Windows DPAPI**) и использует его для тех же Quest API запросов. | **Средний / Высокий** | Аналогично классическому режиму + риск компрометации токена, если вы случайно передадите `settings.json` вместе с профилем Windows или вставите токен на стороннем сайте. | Никому не передавайте свой токен; используйте встроенное шифрование DPAPI; для отключения сотрите токен / перейдите в Безопасный режим (токен удалится автоматически). |
+| **6. Игровые квесты с API-heartbeat (`PLAY_ON_DESKTOP` / `PLAY_ACTIVITY`)** | Запускает `.exe`-заглушку + IPC и шлёт `POST /quests/{id}/heartbeat` каждые `30 сек` до достижения цели. | **Средний** | При завышенной частоте, сбое заглушки или одновременных сессиях возможна детекция аномалии. | Программа сама ограничивает темп (`30 сек`), сбрасывает застой после 4 пустых ответов и не запускает несколько квестов параллельно. |
+| **7. Видео-квесты (`WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE`, `~1.25x`)** | Шлёт `POST /quests/{id}/video-progress` шагами `8–10 сек` раз в `~6.4–8.0 сек` (буфер `+6 сек` после `enroll`), в пакетном режиме — паузы `3–5.5 сек` между квестами. | **Средний / Высокий** | Передача прогресса быстрее `1x` и без реального видеоплеера может помечаться антифродом Discord как *Inauthentic Engagement* (ограничение доступа к квестам / бан квестов). | Не запускайте десятки квестов подряд без перерыва; в пакетном режиме уже вшит щадящий темп `~1.25x` и случайные задержки (jitter), но риск выше, чем при реальном просмотре в клиенте. |
+| **8. Квесты `ACHIEVEMENT_IN_ACTIVITY` (мини-игры `discordsays.com`)** | Программа **только** читает шаги (`0/4`, `0/5`), делает `enroll` и открывает квест в клиенте Discord кнопкой **«▶ В DISCORD»**. | **Минимальный** *(в нашей реализации)* | При ручном запуске через клиент Discord риска нет. *(Попытки авто-подмены через OAuth2 `/oauth2/authorize` и фейковые запросы на `discordsays.com` несут **критический риск** бана — поэтому сознательно не реализованы.)* | Проходите такие 1–2 минутные активности вручную в открывшемся окне Discord. |
+| **9. Анти-пауза видео (патч `index.js` Electron Discord)** | Патчит файл запуска модуля `discord_desktop_core` (с резервной копией `index.js.bak`), блокируя `blur` / `visibilitychange` и программную паузу видео. | **Низкий / Средний** | Модификация клиентских файлов Electron (формально client mod). После обновлений Discord патч сбрасывается и может требовать повторного включения. | Используется только на классическом Electron-клиенте (на Phoenix скрыта); при проблемах отключается в один клик с возвратом `index.js.bak`. |
+
+#### Практические рекомендации по безопасности
+1. **Если максимальная сохранность аккаунта в приоритете:** выберите режим **«Phoenix · Без вкладки Квесты (Безопасный)»** и используйте только локальные `.exe`-заглушки + IPC, а квесты принимайте и завершайте в самом клиенте Discord.
+2. **Если используете вкладку «Квесты»:** не оставляйте программу фармить круглосуточно, не запускайте параллельно сторонние скрипты/Vencord-плагины для квестов на том же аккаунте и не делитесь файлом `settings.json`.
+3. **Защита от античитов:** при запуске реальных игр с античитом (Vanguard, EAC, BattlEye, FACEIT) полностью останавливайте фарм кнопкой **«Остановить»**.
+4. **Токен аккаунта:** никогда не вставляйте токен в открытом виде в сторонние инструменты. В этом приложении токен шифруется средствами **Windows DPAPI** (расшифровка возможна только под вашей учётной записью Windows на этом же ПК).
 
 ---
 
@@ -161,8 +193,12 @@ cargo test
   - **Advanced Phoenix (Browser Token):** Step-by-step setup modal with 4 screenshots, risk warning, automatic quote stripping, and Discord API verification. Tokens are encrypted in `settings.json` with **Windows DPAPI** and masked in the UI.
 - 🎯 **«QUESTS» Tab (Play, Video & Activity Quests):**
   - Syncs account quests from `/quests/@me` and targeted placements `/quests/get-decisions`.
-  - Supports video quests (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) paced at a conservative **~1.25x** speed (`8–10s` steps every `~6.4–8.0s`, `+6s` enrollment buffer, and batch pauses), desktop/activity quests (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`), plus non-automatable stream/console badges (`STREAM_ON_DESKTOP`, `XBOX`, `PS`, `ACHIEVEMENT`).
-  - In-app quest enrollment, dual launch buttons (`▶ VIDEO` / `▶ PLAY`), inline `+ .EXE` assignment on cards missing a `.exe`, filters (`ALL`, `AVAILABLE`, `VIDEO`, `PLAY`), hide-completed toggle, and one-click **«▶ COMPLETE ALL QUESTS»** batch mode with rewards summary banner and tray balloon notifications.
+  - Supports video quests (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) paced at a conservative **~1.25x** speed (`8–10s` steps every `~6.4–8.0s`, `+6s` enrollment buffer, and `3–5.5s` batch pauses) and desktop/activity quests (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`).
+  - Safe **`ACHIEVEMENT_IN_ACTIVITY`** support: accurate step progress (`0/4`, `0/5` instead of `0/1 min`), `task_description` hover tooltips, quest enrollment, and a **«▶ IN DISCORD»** button to open the activity directly in the Discord Desktop client (no risky OAuth2 / `discordsays.com` spoofing).
+  - Clear `DISCORD ONLY` badges for unsupported platforms (`STREAM_ON_DESKTOP`, `PLAY_ON_XBOX`, `PLAY_ON_PLAYSTATION`).
+  - In-app quest enrollment, dual launch buttons (`▶ VIDEO` / `▶ PLAY`), inline `+ .EXE` assignment on cards missing a `.exe`, filters (`ALL`, `AVAILABLE`, `VIDEO`, `PLAY`), hide-completed toggle, and one-click **«▶ COMPLETE ALL QUESTS»** batch mode with stall detection (4 stalled heartbeats), rewards summary banner, and tray balloon notifications.
+- 🔗 **Direct Discord Desktop Deep Linking:**
+  - Passes `discord://-/quests/...` directly to the running or installed Discord Desktop client (`--url -- discord://...`) instead of opening a web browser.
 - ➕ **Custom Games (`+ GAME`):** Add custom titles by picking a running `.exe` process or looking up metadata via Discord App ID.
 - 🔄 **Atomic In-Place Auto-Updater:**
   - In-place executable swap avoiding Windows file locks (`ERROR_ACCESS_DENIED`).
@@ -189,7 +225,8 @@ cargo test
 - Displays active, available, and completed Discord quests with reward badges (`Orbs`, decorations, etc.) and live progress bars (hidden in Safe No-Quests Phoenix mode).
 - **Filters:** `ALL`, `AVAILABLE`, `VIDEO`, `PLAY` plus a `Hide completed` toggle.
 - **Video Quests:** Enrolls and reports playback progress at `~1.25x` pacing (`8–10s` steps every `~6.4–8.0s` with a `+6s` enrollment drift buffer), with a **«▶ COMPLETE ALL QUESTS»** button to process all pending video and play quests sequentially with stall detection, rewards summary banner, and tray notifications.
-- **Play / Activity Quests:** Automatically pairs the matching `.exe` stub (or offers an inline `+ .EXE` button when missing from the catalog) with Discord IPC and background quest heartbeats. Quests offering both Video and Play options show both launch buttons.
+- **Play / Activity Quests:** Automatically pairs the matching `.exe` stub (or offers an inline `+ .EXE` button when missing from the catalog) with Discord IPC and background quest heartbeats every 30s. Quests offering both Video and Play options show both launch buttons.
+- **`ACHIEVEMENT_IN_ACTIVITY` Quests:** Displays real step counters (`0/4`, `0/5`), hover task descriptions, auto-enrollment in batch mode, and a **«▶ IN DISCORD»** button to launch the embedded activity safely inside Discord Desktop.
 
 #### 4. Settings (`⚙`)
 - Interface language (including tray menu), UI scale, and 2.5D parallax backdrop (`Off` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Tsaritsa` / `Endfield · Kay`).
@@ -198,6 +235,33 @@ cargo test
 - Running PC game collision avoidance, minimize-to-tray, and Windows autostart (`--autostart`) toggles.
 - Discord video anti-pause toggle (old Discord client only) and one-click Discord restart.
 - One-click GitHub update check and upgrade.
+
+---
+
+### ⚠️ Risks, Safety & Limitations (Detailed Breakdown by Usage Mode)
+
+> [!WARNING]
+> Any automation involving a Discord user token (HTTP Quest API calls, accelerated quest progress reporting, or modifying Electron client files) violates Discord's **Terms of Service (ToS)** and **Inauthentic Engagement** policies. Choose your operating mode carefully based on your risk tolerance.
+
+#### Risk Matrix Across Usage Scenarios
+
+| Scenario / Feature | What the App Actually Does | Risk Level | Potential Consequences | How to Minimize Risk |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Safe Mode (`Phoenix · No Quests Tab`)** | Never reads or stores a token, sends zero Quest HTTP API requests, and purges any saved token from `settings.json`. Uses only Local IPC and `.exe` stubs. | **Minimal** | Virtually zero API exposure; the official Discord client handles quest acceptance, heartbeats, and reward claiming. | Recommended default for main accounts: enroll and claim rewards/captchas directly in Discord. |
+| **2. «CATALOG» & «AUTO FARM» (Local IPC + `.exe` Stub)** | Connects to local pipe `\\.\pipe\discord-ipc-0` (`SET_ACTIVITY`) and spawns `dummy_game.exe` under the matching `.exe` filename. | **Low** | Local Rich Presence simulation only. Possible process-name clash if you run real anti-cheat protected online games at the same time. | Enable *"Ignore games running on PC"*, avoid hyper-aggressive rotation intervals, and stop farming before launching games with kernel anti-cheats. |
+| **3. Play Quests in Safe Mode (Manual Enroll + Stub)** | You accept the quest in Discord, run the stub here, and the official Discord client sends its own heartbeats. | **Low** | Discord sees the expected `.exe` process name and normal client telemetry. | Run one quest at a time for its natural duration (~15 min) and stop it once done. |
+| **4. Classic Mode (Local LevelDB Token Extraction)** | Reads encrypted local session token from `%APPDATA%\discord*\Local Storage\leveldb` (DPAPI + AES-GCM) and calls `/quests/@me`, `/enroll`, `/heartbeat`, `/video-progress`. | **Medium / High** | Automating endpoints with a user token constitutes self-botting under Discord ToS; anomalous patterns may trigger warnings, temporary quest bans (~14 days), or account flags. | Avoid using on high-value primary accounts; prefer Safe Mode when you only need desktop play quests. |
+| **5. Advanced Phoenix (Browser Token)** | Stores the user-supplied token in `settings.json` encrypted via **Windows DPAPI** and uses it for the same Quest API endpoints. | **Medium / High** | Same ToS exposure as Classic Mode, plus local token exposure risk if you share `settings.json` or paste your token elsewhere. | Never share your token; rely on DPAPI storage; switch back to Safe Mode to purge the token automatically. |
+| **6. Play Quests via API Heartbeat (`PLAY_ON_DESKTOP` / `PLAY_ACTIVITY`)** | Runs the `.exe` stub + IPC alongside `POST /quests/{id}/heartbeat` every `30s`. | **Medium** | Anomalous heartbeat patterns or missing `.exe` stubs can trigger stalls or anti-abuse heuristics. | Keep 30s pacing (enforced), let the 4-heartbeat stall guard abort broken tasks, and run quests sequentially rather than in parallel. |
+| **7. Video Quests (`WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE`, `~1.25x`)** | Sends `POST /quests/{id}/video-progress` in `8–10s` steps every `~6.4–8.0s` (`+6s` enroll buffer, `3–5.5s` jittered pauses between quests). | **Medium / High** | Headless progress faster than `1x` real-time without an active video player can be flagged as *Inauthentic Engagement* (quest bans / account restrictions). | Avoid running large bursts continuously; `~1.25x` pacing and jitter are built in, yet watching in Discord remains safer than API spoofing. |
+| **8. `ACHIEVEMENT_IN_ACTIVITY` Quests (`discordsays.com`)** | Only reads step progress (`0/4`, `0/5`), performs `/enroll`, and opens the quest in Discord Desktop via **«▶ IN DISCORD»**. | **Minimal** *(as implemented)* | Manual play inside Discord carries no automation risk. *(Silent OAuth2 `/oauth2/authorize` grants and forged `discordsays.com` progress requests carry **critical ban risk** and are intentionally not implemented.)* | Complete these short 1–2 minute mini-activities manually inside the Discord window. |
+| **9. Video Anti-Pause (`index.js` Electron Patch)** | Patches `discord_desktop_core`'s `index.js` (keeping an `index.js.bak` backup) to suppress `blur` / `visibilitychange` and non-user `pause()` calls. | **Low / Medium** | Client file modification (ToS client-mod rule). Overwritten whenever Discord updates. | Only available for classic Electron Discord (hidden on Phoenix); disable anytime in one click to restore `index.js.bak`. |
+
+#### Practical Safety Guidelines
+1. **Maximum account safety:** Use **«Phoenix · No Quests Tab (Safe)»** with local `.exe` stubs + IPC, and accept/claim quests directly inside Discord.
+2. **When using the Quests tab:** Avoid 24/7 farming, never stack other quest scripts/Vencord plugins simultaneously on the same account, and never share `settings.json`.
+3. **Anti-cheat hygiene:** Stop all stub processes before launching games protected by kernel anti-cheats (Vanguard, EAC, BattlEye, FACEIT).
+4. **Token security:** Tokens are encrypted via **Windows DPAPI** (`CryptProtectData`), binding decryption to your current Windows user account on that machine.
 
 ---
 
