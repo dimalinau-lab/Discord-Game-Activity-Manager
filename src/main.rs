@@ -238,25 +238,42 @@ impl AppSettings {
         PathBuf::from("settings.json")
     }
 
-    pub fn load() -> Self {
-        let path = Self::file_path();
-        if path.exists() {
-            if let Ok(data) = std::fs::read_to_string(&path) {
-                if let Ok(settings) = serde_json::from_str(&data) {
-                    return settings;
-                }
-            }
+    fn load_from(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
-        let def = Self::default();
-        def.save();
-        def
     }
 
-    pub fn save(&self) {
-        let path = Self::file_path();
-        if let Ok(data) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, data);
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        // Never discard an unreadable file, even on the first save after recovery.
+        if let Ok(bytes) = std::fs::read(path) {
+            if serde_json::from_slice::<Self>(&bytes).is_err() {
+                let backup = path.with_extension(format!(
+                    "corrupt-{}.json", Local::now().format("%Y%m%d-%H%M%S-%f")
+                ));
+                let mut out = std::fs::File::create_new(backup)?;
+                out.write_all(&bytes)?;
+                out.sync_all()?;
+            }
+        } else if path.try_exists()? {
+            return Err(std::io::Error::other("Cannot read existing settings"));
         }
+        let data = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
     }
 }
 
@@ -639,6 +656,7 @@ struct GameFarmerApp {
 
     // Сохраненное состояние настроек для автосохранения
     saved_settings: AppSettings,
+    save_retry: Option<Instant>,
 
     // IPC клиент Discord Rich Presence
     discord_ipc: DiscordIpc,
@@ -662,6 +680,7 @@ struct GameFarmerApp {
     quests_filter: QuestFilter,
     quests_hide_completed: bool,
     quest_rewards_banner: Option<QuestRewardsSummary>,
+    account_cancel: Arc<AtomicBool>,
     quests_event_tx: std::sync::mpsc::Sender<quest_api::QuestsSyncEvent>,
     quests_event_rx: std::sync::mpsc::Receiver<quest_api::QuestsSyncEvent>,
     anti_pause_active: bool,
@@ -717,7 +736,20 @@ impl Default for GameFarmerApp {
         let mut updater = AutoUpdater::new();
         updater.check_github_update();
 
-        Self::from_settings(AppSettings::load(), updater)
+        let path = AppSettings::file_path();
+        let settings = AppSettings::load_from(&path);
+        let error = settings.as_ref().err().map(ToString::to_string);
+        let mut app = Self::from_settings(settings.unwrap_or_default(), updater);
+        if let Some(err) = error {
+            app.add_log(&format!("settings.json: {err}"));
+            app.show_logs_drawer = true;
+        } else if !path.exists() {
+            if let Err(err) = app.saved_settings.save_to(&path) {
+                app.add_log(&format!("settings.json: {err}"));
+                app.show_logs_drawer = true;
+            }
+        }
+        app
     }
 }
 
@@ -832,6 +864,7 @@ impl GameFarmerApp {
             quests_filter: QuestFilter::All,
             quests_hide_completed: false,
             quest_rewards_banner: None,
+            account_cancel: Arc::new(AtomicBool::new(false)),
             quests_event_tx,
             quests_event_rx,
             anti_pause_active: anti_pause::is_anti_pause_installed(),
@@ -864,16 +897,17 @@ impl GameFarmerApp {
             quests_scroll_y: 0.0,
             settings_scroll_y: 0.0,
             saved_settings: loaded_settings,
+            save_retry: None,
         }
     }
 }
 
 impl Drop for GameFarmerApp {
     fn drop(&mut self) {
+        self.account_cancel.store(true, Ordering::Release);
         self.stop_all_active_games();
         self.discord_ipc.clear_activity();
-        #[cfg(not(test))]
-        self.saved_settings.save();
+        self.persist_settings();
     }
 }
 
@@ -1188,6 +1222,9 @@ impl GameFarmerApp {
     }
 
     pub(crate) fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray_manager.is_none() {
+            return;
+        }
         self.is_hidden_to_tray = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1305,7 +1342,7 @@ impl GameFarmerApp {
         let cached_token = self.discord_token.clone();
         let allow_local = self.operating_mode.allow_local_token_extract();
         let tx = self.quests_event_tx.clone();
-        let rx = quest_api::spawn_quests_sync(cached_token, allow_local, ctx.clone());
+        let rx = quest_api::spawn_quests_sync(cached_token, allow_local, ctx.clone(), self.account_cancel.clone());
         std::thread::spawn(move || {
             if let Ok(ev) = rx.recv() {
                 let _ = tx.send(ev);
@@ -1315,6 +1352,9 @@ impl GameFarmerApp {
     }
 
     pub(crate) fn accept_discord_quest(&mut self, quest_id: String, ctx: egui::Context) {
+        if !self.operating_mode.allow_api() {
+            return;
+        }
         let Some(token) = self.discord_token.clone() else {
             return;
         };
@@ -1322,7 +1362,7 @@ impl GameFarmerApp {
             return;
         }
         self.quests_enrolling_id = Some(quest_id.clone());
-        quest_api::spawn_enroll_quest(token, quest_id, ctx, self.quests_event_tx.clone());
+        quest_api::spawn_enroll_quest(token, quest_id, ctx, self.quests_event_tx.clone(), self.account_cancel.clone());
     }
 
     pub(crate) fn launch_discord_quest(
@@ -1331,6 +1371,9 @@ impl GameFarmerApp {
         run_video: bool,
         ctx: egui::Context,
     ) {
+        if !self.operating_mode.allow_api() {
+            return;
+        }
         if run_video {
             let Some(token) = self.discord_token.clone() else { return };
             let Some(ref vtask) = quest.video_task else {
@@ -1432,6 +1475,9 @@ impl GameFarmerApp {
     }
 
     pub(crate) fn launch_all_quests(&mut self, ctx: egui::Context) {
+        if !self.operating_mode.allow_api() {
+            return;
+        }
         let Some(token) = self.discord_token.clone() else {
             return;
         };
@@ -1688,16 +1734,21 @@ impl GameFarmerApp {
         (candidates, excluded_on_pc)
     }
 
-    /// Остановка ВСЕХ запущенных процессов без блокировки UI-потока
-    fn stop_all_active_games(&mut self) {
-        self.session.stop(Instant::now());
+    fn cancel_quest_worker(&mut self) {
+        if let Some(sig) = self.quest_stop_signal.take() {
+            sig.store(true, Ordering::Release);
+        }
         self.worker = WorkerMessages::default();
         self.active_quest_status = None;
         self.active_quest_id = None;
         self.active_quest_exe_label = None;
-        if let Some(sig) = self.quest_stop_signal.take() {
-            sig.store(true, Ordering::Relaxed);
-        }
+    }
+
+    /// Остановка ВСЕХ запущенных процессов без блокировки UI-потока
+    fn stop_all_active_games(&mut self) {
+        self.current_ipc_index = 0;
+        self.session.stop(Instant::now());
+        self.cancel_quest_worker();
         let mut drained = std::mem::take(&mut self.running_processes);
         for rp in &mut drained {
             let _ = rp.child.kill();
@@ -1853,12 +1904,9 @@ impl GameFarmerApp {
                                 );
                                 let _ = handle.join();
                             }
-                        } else if let Some(un_quest_name) = quest_api::get_unenrolled_quest_name(&token, &app_id, &clean_title) {
-                            if !stop_sig.load(Ordering::Relaxed) {
-                                let _ = log_tx.send(format!(
-                                    "⚠️ '{}' — not enrolled",
-                                    un_quest_name
-                                ));
+                        } else if !stop_sig.load(Ordering::Relaxed) {
+                            if let Some(un_quest_name) = quest_api::get_unenrolled_quest_name(&token, &app_id, &clean_title) {
+                                let _ = log_tx.send(format!("⚠️ '{}' — not enrolled", un_quest_name));
                             }
                         }
                     });
@@ -2066,15 +2114,111 @@ impl GameFarmerApp {
 }
 
 impl GameFarmerApp {
+    fn persist_settings(&mut self) {
+        if cfg!(test) || self.save_retry.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        // Автоматическое сохранение настроек при их изменении
+        let current_settings = AppSettings {
+            language: self.language,
+            ui_scale: self.ui_scale,
+            interval_minutes: self.interval_minutes,
+            batch_size: self.batch_size,
+            exclude_running_pc_games: self.exclude_running_pc_games,
+            minimize_to_tray: self.minimize_to_tray,
+            farmed_history: self.farmed_history_names.iter().cloned().collect(),
+            favorite_games: self.favorite_games.iter().cloned().collect(),
+            random_only_favorites: self.random_only_favorites,
+            onboarding_completed: self.onboarding_completed,
+            safe_no_api_mode: !self.operating_mode.allow_api(),
+            operating_mode: Some(self.operating_mode),
+            discord_token: self.stored_encrypted_token.clone(),
+            parallax_enabled: self.parallax_theme.is_enabled(),
+            parallax_theme: Some(self.parallax_theme),
+        };
+        if current_settings != self.saved_settings {
+            match current_settings.save_to(&AppSettings::file_path()) {
+                Ok(()) => {
+                    self.saved_settings = current_settings;
+                    self.save_retry = None;
+                }
+                Err(err) => {
+                    if self.save_retry.is_none() {
+                        self.add_log(&format!("settings.json: {err}"));
+                        self.show_logs_drawer = true;
+                    }
+                    self.save_retry = Some(Instant::now() + Duration::from_secs(10));
+                }
+            }
+        }
+    }
+
+    fn reap_exited_games(&mut self) {
+        if self.running_processes.is_empty() {
+            return;
+        }
+        let active_pid = self.running_processes.get(self.current_ipc_index).map(|rp| rp.child.id());
+        let mut exited = Vec::new();
+        self.running_processes.retain_mut(|rp| {
+            if let Ok(Some(status)) = rp.child.try_wait() {
+                exited.push(format!("{} — {status}", rp.game.name));
+                return false;
+            }
+            true
+        });
+        if exited.is_empty() {
+            return;
+        }
+        for line in exited {
+            self.add_log(&line);
+        }
+        if self.running_processes.is_empty() {
+            self.stop_farming();
+        } else if let Some(idx) = self.running_processes.iter().position(|rp| Some(rp.child.id()) == active_pid) {
+            self.current_ipc_index = idx;
+        } else {
+            self.current_ipc_index = 0;
+            let rp = &self.running_processes[0];
+            self.discord_ipc.set_activity(&rp.game.app_id, &rp.game.name, "In Game", Some(rp.child.id()));
+        }
+    }
+
     fn update_ui(&mut self, ctx: &egui::Context) {
         // Обработка закрытия окна (сворачивание в трей при клике на крестик)
         if ctx.input(|i| i.viewport().close_requested())
-            && self.minimize_to_tray && !self.is_quitting
+            && self.minimize_to_tray && self.tray_manager.is_some() && !self.is_quitting
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
         }
 
+        self.poll_runtime(ctx);
+        if self.is_quitting {
+            return;
+        }
+        if std::mem::take(&mut self.timer_attention_pending) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+
+        self.render_artcraft_ui(ctx);
+
+        self.persist_settings();
+
+        // Не запрашиваем периодическую перерисовку, когда окно скрыто в трей:
+        // на Windows скрытый HWND не получает WM_PAINT, и таймер зациклит winit в ControlFlow::Poll.
+        if !self.is_hidden_to_tray {
+            let parallax_active = self.parallax_theme.is_enabled();
+            if parallax_active {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn poll_runtime(&mut self, ctx: &egui::Context) {
         // Опрос событий системного трея
         if let Some(tray) = &self.tray_manager {
             let tooltip = if self.session.kind().is_some() {
@@ -2089,48 +2233,47 @@ impl GameFarmerApp {
                 "Discord Game Activity Manager (Остановлен)".to_string()
             };
             tray.set_tooltip(&tooltip);
-
-            if let Some(action) = tray.update() {
-                match action {
-                    tray::TrayAction::Show => {
-                        self.show_from_tray(ctx);
-                    }
-                    tray::TrayAction::Hide => {
-                        self.hide_to_tray(ctx);
-                    }
-                    tray::TrayAction::NextGame => {
-                        if self.session.kind() == Some(RunKind::Random)
-                            || (self.session.kind().is_none() && self.app_mode == AppMode::RandomBatch)
-                        {
-                            self.launch_random_batch();
+        }
+        while let Some(action) = self.tray_manager.as_ref().and_then(tray::TrayManager::update) {
+            match action {
+                tray::TrayAction::Show => {
+                    self.show_from_tray(ctx);
+                }
+                tray::TrayAction::Hide => {
+                    self.hide_to_tray(ctx);
+                }
+                tray::TrayAction::NextGame => {
+                    if self.session.kind() == Some(RunKind::Random)
+                        || (self.session.kind().is_none() && self.app_mode == AppMode::RandomBatch)
+                    {
+                        self.launch_random_batch();
+                    } else {
+                        let candidates: Vec<&DbGame> = self.all_games.iter()
+                            .filter(|g| !self.farmed_history_names.contains(&g.name))
+                            .collect();
+                        let chosen = if !candidates.is_empty() {
+                            let mut rng = rand::thread_rng();
+                            candidates[rand::Rng::gen_range(&mut rng, 0..candidates.len())]
+                        } else if !self.all_games.is_empty() {
+                            let mut rng = rand::thread_rng();
+                            &self.all_games[rand::Rng::gen_range(&mut rng, 0..self.all_games.len())]
                         } else {
-                            let candidates: Vec<&DbGame> = self.all_games.iter()
-                                .filter(|g| !self.farmed_history_names.contains(&g.name))
-                                .collect();
-                            let chosen = if !candidates.is_empty() {
-                                let mut rng = rand::thread_rng();
-                                candidates[rand::Rng::gen_range(&mut rng, 0..candidates.len())]
-                            } else if !self.all_games.is_empty() {
-                                let mut rng = rand::thread_rng();
-                                &self.all_games[rand::Rng::gen_range(&mut rng, 0..self.all_games.len())]
-                            } else {
-                                return;
-                            };
-                            self.launch_single_game(chosen.name.clone(), chosen.exe.clone(), chosen.id.clone());
-                        }
+                            continue;
+                        };
+                        self.launch_single_game(chosen.name.clone(), chosen.exe.clone(), chosen.id.clone());
                     }
-                    tray::TrayAction::StopGames => {
-                        self.stop_farming();
-                    }
-                    tray::TrayAction::Quit => {
-                        self.is_quitting = true;
-                        self.stop_all_active_games();
-                        self.discord_ipc.clear_activity_and_wait(Duration::from_millis(300));
-                        self.saved_settings.save();
-                        self.tray_manager = None;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
-                    }
+                }
+                tray::TrayAction::StopGames => {
+                    self.stop_farming();
+                }
+                tray::TrayAction::Quit => {
+                    self.is_quitting = true;
+                    self.stop_all_active_games();
+                    self.discord_ipc.clear_activity_and_wait(Duration::from_millis(300));
+                    self.persist_settings();
+                    self.tray_manager = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
             }
         }
@@ -2417,12 +2560,13 @@ impl GameFarmerApp {
             self.is_quitting = true;
             self.stop_all_active_games();
             self.discord_ipc.clear_activity_and_wait(Duration::from_millis(300));
-            self.saved_settings.save();
+            self.persist_settings();
             self.tray_manager = None;
             self.single_instance = None;
             std::process::exit(0);
         }
 
+        self.reap_exited_games();
         // Таймер активности
         if self.session.kind().is_some() {
             if let Some(kind) = self.session.expired(Instant::now(), self.interval_minutes) {
@@ -2519,62 +2663,60 @@ impl GameFarmerApp {
                 }
             }
         }
+    }
+}
 
-        if std::mem::take(&mut self.timer_attention_pending) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
+// Hidden windows do not reliably receive WM_PAINT. Keep one owner of the
+// runtime state at a time, without rendering or forcing the window visible.
+struct DesktopApp {
+    state: Arc<std::sync::Mutex<GameFarmerApp>>,
+    shutdown: Arc<AtomicBool>,
+    ticker: Option<std::thread::JoinHandle<()>>,
+}
 
-        self.render_artcraft_ui(ctx);
-
-        // Автоматическое сохранение настроек при их изменении
-        let current_settings = AppSettings {
-            language: self.language,
-            ui_scale: self.ui_scale,
-            interval_minutes: self.interval_minutes,
-            batch_size: self.batch_size,
-            exclude_running_pc_games: self.exclude_running_pc_games,
-            minimize_to_tray: self.minimize_to_tray,
-            farmed_history: self.farmed_history_names.iter().cloned().collect(),
-            favorite_games: self.favorite_games.iter().cloned().collect(),
-            random_only_favorites: self.random_only_favorites,
-            onboarding_completed: self.onboarding_completed,
-            safe_no_api_mode: !self.operating_mode.allow_api(),
-            operating_mode: Some(self.operating_mode),
-            discord_token: self.stored_encrypted_token.clone(),
-            parallax_enabled: self.parallax_theme.is_enabled(),
-            parallax_theme: Some(self.parallax_theme),
-        };
-        if current_settings != self.saved_settings {
-            #[cfg(not(test))]
-            current_settings.save();
-            self.saved_settings = current_settings;
-        }
-
-        // Не запрашиваем периодическую перерисовку, когда окно скрыто в трей:
-        // на Windows скрытый HWND не получает WM_PAINT, и таймер зациклит winit в ControlFlow::Poll.
-        if !self.is_hidden_to_tray {
-            let parallax_active = self.parallax_theme.is_enabled();
-            if parallax_active {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(200));
+impl DesktopApp {
+    fn new(app: GameFarmerApp, ctx: egui::Context) -> std::io::Result<Self> {
+        let state = Arc::new(std::sync::Mutex::new(app));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let shared = state.clone();
+        let ticker = std::thread::Builder::new().name("tray-timer".into()).spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(250));
+                if let Ok(mut app) = shared.try_lock() {
+                    if !app.is_quitting && app.is_hidden_to_tray {
+                        app.poll_runtime(&ctx);
+                        app.persist_settings();
+                    }
+                }
             }
+        })?;
+        Ok(Self { state, shutdown, ticker: Some(ticker) })
+    }
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.ticker.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
         }
     }
 }
 
-impl eframe::App for GameFarmerApp {
+impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_ui(ctx);
+        self.state.lock().unwrap().update_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_all_active_games();
-        self.discord_ipc.clear_activity();
-        self.saved_settings.save();
-        self.tray_manager = None;
+        let mut app = self.state.lock().unwrap();
+        app.is_quitting = true;
+        app.stop_all_active_games();
+        app.discord_ipc.clear_activity();
+        app.persist_settings();
+        app.tray_manager = None;
     }
 }
 
@@ -2684,11 +2826,11 @@ fn main() -> eframe::Result<()> {
             if autostart {
                 app.app_mode = AppMode::RandomBatch;
                 app.launch_random_batch();
-                if app.minimize_to_tray {
+                if app.minimize_to_tray && app.tray_manager.is_some() {
                     app.hide_to_tray(&cc.egui_ctx);
                 }
             }
-            Ok(Box::new(app))
+            Ok(Box::new(DesktopApp::new(app, cc.egui_ctx.clone())?))
         }),
     )
 }
@@ -2716,20 +2858,40 @@ impl GameFarmerApp {
         slot.as_ref()
     }
 
+    fn reset_account_requests(&mut self) {
+        if self.session.kind() == Some(RunKind::Queue) || self.active_quest_id.is_some() {
+            self.stop_farming();
+        } else {
+            // Ordinary local games can continue without the optional account worker.
+            self.cancel_quest_worker();
+        }
+        self.account_cancel.store(true, Ordering::Release);
+        self.account_cancel = Arc::new(AtomicBool::new(false));
+        (self.quests_event_tx, self.quests_event_rx) = std::sync::mpsc::channel();
+        self.quests_enrolling_id = None;
+        self.quest_rewards_banner = None;
+        self.timer_attention_pending = false;
+        self.quests_list.clear();
+        self.quests_error = None;
+        self.quests_loading = false;
+    }
+
     pub(crate) fn clear_token_state(&mut self) {
-        self.apply_token(None);
+        self.reset_account_requests();
+        self.discord_token = None;
+        self.stored_encrypted_token = None;
         self.token_input.clear();
         self.token_revealed = false;
         self.token_status = None;
         self.token_action_rx = None;
         self.pending_phoenix_activate = false;
         self.phoenix_verified_ready = false;
-        self.quests_list.clear();
-        self.quests_error = None;
-        self.quests_loading = false;
     }
 
     pub(crate) fn set_operating_mode(&mut self, mode: OperatingMode, ctx: &egui::Context) {
+        if self.operating_mode != mode && self.operating_mode.allow_api() && mode.allow_api() {
+            self.reset_account_requests();
+        }
         self.operating_mode = mode;
         if !mode.allow_api() {
             self.clear_token_state();
@@ -2751,6 +2913,13 @@ impl GameFarmerApp {
             .as_deref()
             .map(quest_api::normalize_token_input)
             .filter(|s| !s.is_empty());
+        if self.discord_token != normalized {
+            self.reset_account_requests();
+        }
+        self.store_account_token(normalized);
+    }
+
+    fn store_account_token(&mut self, normalized: Option<String>) {
         self.stored_encrypted_token = normalized
             .as_deref()
             .and_then(quest_api::encrypt_token_for_storage);
@@ -2758,18 +2927,17 @@ impl GameFarmerApp {
     }
 
     fn sync_discovered_token(&mut self, token: String) {
-        if !self.operating_mode.allow_api() {
+        if !self.operating_mode.allow_api() || self.discord_token.is_some() {
             return;
         }
         let normalized = quest_api::normalize_token_input(&token);
         if normalized.is_empty() {
             return;
         }
-        let prev = self.discord_token.as_deref();
-        if self.token_input.trim().is_empty() || prev == Some(self.token_input.trim()) {
+        if self.token_input.trim().is_empty() {
             self.token_input = normalized.clone();
         }
-        self.apply_token(Some(normalized));
+        self.store_account_token(Some(normalized));
     }
 }
 

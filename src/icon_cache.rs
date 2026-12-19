@@ -9,6 +9,9 @@ use eframe::egui;
 use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
+mod maintenance;
+use maintenance::{Maintenance, valid_png, numeric_id};
+
 const PETIT_PLANET_APP_ID: &str = "1555078804370890823";
 const PETIT_PLANET_ICON_PNG: &[u8] = include_bytes!("../assets/petitplanet_icon.png");
 const WORKER_COUNT: usize = 4;
@@ -151,6 +154,7 @@ pub struct IconCache {
     rx: Receiver<FetchResult>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     cache_dir: PathBuf,
+    maintenance: Maintenance,
 }
 
 impl IconCache {
@@ -159,6 +163,10 @@ impl IconCache {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("icon_cache")))
             .unwrap_or_else(|| PathBuf::from("icon_cache"));
+        Self::with_dir(initial_meta, cache_dir)
+    }
+
+    fn with_dir(initial_meta: HashMap<String, AppIconMeta>, cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
 
         let meta_map = Arc::new(RwLock::new(initial_meta));
@@ -167,7 +175,9 @@ impl IconCache {
         let (tx, rx) = channel::<FetchResult>();
         let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
+        let maintenance = Maintenance::default();
         for _ in 0..WORKER_COUNT {
+            let gate = maintenance.gate.clone();
             let q_clone = Arc::clone(&queue);
             let tx_clone: Sender<FetchResult> = tx.clone();
             let dir_clone = cache_dir.clone();
@@ -175,7 +185,7 @@ impl IconCache {
             let meta_clone = Arc::clone(&meta_map);
 
             thread::spawn(move || loop {
-                let app_id = {
+                let (app_id, active) = {
                     let (lock, cvar) = &*q_clone;
                     let mut guard = match lock.lock() {
                         Ok(g) => g,
@@ -189,7 +199,7 @@ impl IconCache {
                     }
                     // Берём с конца (LIFO), чтобы приоритет имели карточки на текущем экране
                     match guard.pop_back() {
-                        Some(id) => id,
+                        Some(id) => (id, gate.read().unwrap()),
                         None => continue,
                     }
                 };
@@ -200,6 +210,7 @@ impl IconCache {
                     .and_then(|m| m.get(&app_id).cloned());
                 let res = fetch_or_load_cached_with_meta(&dir_clone, &app_id, meta_opt.as_ref());
                 let _ = tx_clone.send(res);
+                drop(active);
                 if let Ok(guard) = ctx_clone.lock() {
                     if let Some(ref ctx) = *guard {
                         ctx.request_repaint();
@@ -218,14 +229,16 @@ impl IconCache {
             rx,
             ctx_slot,
             cache_dir,
+            maintenance,
         }
     }
 
     /// Обновляет карту метаданных иконок из Discord detectable API и сбрасывает промахи для новых источников.
     pub fn update_remote_meta(&mut self, new_meta: HashMap<String, AppIconMeta>) {
+        self.maintenance.dirty = true;
         if let Ok(mut guard) = self.meta_map.write() {
             for (k, v) in &new_meta {
-                if v.icon_hash.is_some() || v.cover_image_hash.is_some() || v.steam_id.is_some() {
+                if !self.maintenance.exclusive() && numeric_id(k) && (v.icon_hash.is_some() || v.cover_image_hash.is_some() || v.steam_id.is_some()) {
                     let none_file = self.cache_dir.join(format!("{}.none", k));
                     if none_file.exists() {
                         let _ = std::fs::remove_file(none_file);
@@ -241,7 +254,7 @@ impl IconCache {
 
     /// Запрашивает текстуру и описание игры, если она ещё не загружена.
     pub fn ensure_requested(&mut self, app_id: &str) {
-        if app_id.is_empty() || self.requested.contains(app_id) {
+        if !numeric_id(app_id) || self.maintenance.exclusive() || self.requested.contains(app_id) {
             return;
         }
         if let Some(&deadline) = self.retry_after.get(app_id) {
@@ -272,7 +285,9 @@ impl IconCache {
             }
         }
 
+        self.poll_maintenance();
         while let Ok(res) = self.rx.try_recv() {
+            self.maintenance.dirty = true;
             if let Some(desc) = res.description {
                 let clean = desc.trim().to_string();
                 if !clean.is_empty() {
@@ -311,9 +326,12 @@ impl IconCache {
         self.retry_after.clear();
         self.textures.retain(|_, v| v.is_some());
         self.requested.retain(|id| self.textures.contains_key(id));
+        if self.maintenance.exclusive() { return; }
+        self.maintenance.dirty = true;
         if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
             for entry in entries.flatten() {
-                if entry.path().extension().and_then(|e| e.to_str()) == Some("none") {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("none")
+                    && entry.path().file_stem().and_then(|s| s.to_str()).is_some_and(numeric_id) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -408,7 +426,7 @@ fn fetch_or_load_cached_with_meta(
     let cached_desc = std::fs::read_to_string(&meta_path).ok();
     if png_path.exists() {
         if let Ok(bytes) = std::fs::read(&png_path) {
-            if !bytes.is_empty() {
+            if valid_png(&bytes) {
                 return FetchResult {
                     app_id: app_id.to_string(),
                     png_bytes: Some(bytes),
@@ -419,7 +437,13 @@ fn fetch_or_load_cached_with_meta(
         }
     }
 
-    if none_path.exists() {
+    // A broken file takes priority over a stale negative cache entry.
+    if png_path.exists() {
+        let _ = std::fs::remove_file(&none_path);
+        if let Some(result) = fallback_fetch_result(&png_path, &none_path, app_id, cached_desc.clone()) {
+            return result;
+        }
+    } else if none_path.exists() {
         if let Some(res) = fallback_fetch_result(&png_path, &none_path, app_id, cached_desc.clone()) {
             return res;
         }

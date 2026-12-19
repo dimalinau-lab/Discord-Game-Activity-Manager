@@ -55,6 +55,8 @@ impl TrayNotifier {
 
 pub struct TrayManager {
     action_rx: mpsc::Receiver<TrayAction>,
+    #[cfg(all(windows, test))]
+    pub(crate) test_tx: mpsc::Sender<TrayAction>,
     pending_tooltip: Arc<Mutex<Option<String>>>,
     last_tooltip: Mutex<String>,
     pending_language: Arc<Mutex<Option<crate::Language>>>,
@@ -77,6 +79,8 @@ impl TrayManager {
         on_hidden_quit: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
         let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
+        #[cfg(all(windows, test))]
+        let test_tx = action_tx.clone();
         let pending_tooltip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let pending_language: Arc<Mutex<Option<crate::Language>>> = Arc::new(Mutex::new(None));
         let pending_balloon: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
@@ -314,6 +318,8 @@ impl TrayManager {
 
         Ok(Self {
             action_rx,
+            #[cfg(all(windows, test))]
+            test_tx,
             pending_tooltip,
             last_tooltip: Mutex::new("Discord Game Activity Manager".to_string()),
             pending_language,
@@ -373,11 +379,7 @@ impl TrayManager {
     }
 
     pub fn update(&self) -> Option<TrayAction> {
-        let mut result = None;
-        while let Ok(action) = self.action_rx.try_recv() {
-            result = Some(action);
-        }
-        result
+        self.action_rx.try_recv().ok()
     }
 }
 

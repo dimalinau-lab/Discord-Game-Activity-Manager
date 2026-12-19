@@ -876,7 +876,7 @@ fn merge_quest_items(base: &mut Vec<DiscordQuestItem>, extras: Vec<DiscordQuestI
     sort_quests(base);
 }
 
-pub fn fetch_all_quests(token: &str) -> Result<Vec<DiscordQuestItem>, String> {
+fn fetch_all_quests(token: &str, cancelled: &AtomicBool) -> Result<Vec<DiscordQuestItem>, String> {
     let resp = apply_discord_headers(
         ureq::get("https://discord.com/api/v9/quests/@me").timeout(Duration::from_secs(10)),
         token,
@@ -889,6 +889,9 @@ pub fn fetch_all_quests(token: &str) -> Result<Vec<DiscordQuestItem>, String> {
 
     // Добираем промо-квесты из Quest Home placements (включая таргетированные видео-квесты)
     for placement in [3u8, 1u8, 4u8] {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let url = format!(
             "https://discord.com/api/v9/quests/get-decisions?placement={}&num_decisions_requested=15",
             placement
@@ -973,9 +976,13 @@ pub fn spawn_quests_sync(
     cached_token: Option<String>,
     allow_local_extract: bool,
     ctx: egui::Context,
+    cancelled: Arc<AtomicBool>,
 ) -> std::sync::mpsc::Receiver<QuestsSyncEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let token = cached_token.or_else(|| {
             if allow_local_extract {
                 extract_discord_token()
@@ -984,7 +991,8 @@ pub fn spawn_quests_sync(
             }
         });
         let quests = match token.as_deref() {
-            Some(tok) => fetch_all_quests(tok),
+            Some(tok) if !cancelled.load(Ordering::Acquire) => fetch_all_quests(tok, &cancelled),
+            Some(_) => return,
             None => Ok(Vec::new()),
         };
         let _ = tx.send(QuestsSyncEvent::Loaded { token, quests });
@@ -998,8 +1006,12 @@ pub fn spawn_enroll_quest(
     quest_id: String,
     ctx: egui::Context,
     tx: Sender<QuestsSyncEvent>,
+    cancelled: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let result = enroll_quest(&token, &quest_id);
         let _ = tx.send(QuestsSyncEvent::Enrolled {
             quest_id,
@@ -1297,9 +1309,12 @@ fn run_play_quest_loop(
         return PlayQuestOutcome::Skipped("missing play task".to_string());
     };
 
+    if cfg.stop_signal.load(Ordering::Acquire) {
+        return PlayQuestOutcome::Stopped;
+    }
     let child = spawn_play_quest_stub(spec, cfg.job_handle_raw, &cfg.status_sender);
     let child_pid = child.as_ref().map(|c| c.id());
-    let _guard = StubChildGuard {
+    let mut guard = StubChildGuard {
         child,
         child_pid,
         app_id: spec.app_id.clone(),
@@ -1358,6 +1373,11 @@ fn run_play_quest_loop(
             if cfg.stop_signal.load(Ordering::Relaxed) {
                 return PlayQuestOutcome::Stopped;
             }
+            if let Some(child) = guard.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return PlayQuestOutcome::Skipped(format!("{} — {status}", spec.game_name));
+                }
+            }
             if sec == 15 && !spec.app_id.is_empty() {
                 cfg.discord_ipc
                     .ensure_activity(&spec.app_id, &spec.game_name, "In Game", child_pid);
@@ -1398,6 +1418,9 @@ fn run_play_quest_loop(
                 cfg.ctx.request_repaint();
 
                 if is_done {
+                    if cfg.stop_signal.load(Ordering::Acquire) {
+                        return PlayQuestOutcome::Stopped;
+                    }
                     let _ = send_heartbeat(
                         token,
                         &enrolled_q.quest_id,
@@ -1473,6 +1496,9 @@ pub fn spawn_all_quests_worker(mut cfg: AllQuestsBatchConfig) -> thread::JoinHan
             });
             cfg.ctx.request_repaint();
 
+            if cfg.stop_signal.load(Ordering::Acquire) {
+                break;
+            }
             if !item.quest.enrolled {
                 let enroll_res = enroll_quest(&cfg.token, &item.quest.quest_id);
                 let enrolled_at = Utc::now().timestamp();
@@ -1862,6 +1888,9 @@ pub fn spawn_quest_heartbeat_worker_with_events(
                     }
 
                     if is_done {
+                        if stop_signal.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = send_heartbeat(&token, &quest.quest_id, &quest.app_id, &quest.task_key, true);
                         let _ = status_sender.send("100% COMPLETED".to_string());
                         break;

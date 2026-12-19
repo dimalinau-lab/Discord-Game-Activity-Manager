@@ -2136,6 +2136,9 @@ impl GameFarmerApp {
 
                     draw_h_divider(ui);
 
+                    self.icon_cache.settings_ui(ui, self.language);
+                    draw_h_divider(ui);
+
                     // 3. Безопасность и поведение
                     ui.label(RichText::new(t.settings_security.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
                     ui.add_space(6.0);
@@ -2313,8 +2316,7 @@ impl GameFarmerApp {
                         {
                             let trimmed = quest_api::normalize_token_input(&self.token_input);
                             if trimmed.is_empty() {
-                                self.apply_token(None);
-                                self.token_input.clear();
+                                self.clear_token_state();
                                 self.token_status = Some((true, t.token_cleared_msg.to_string()));
                                 self.add_log(t.token_cleared_msg);
                             } else {

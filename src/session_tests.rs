@@ -202,3 +202,171 @@ fn failed_replacement_preserves_real_process_and_success_swaps_it() {
     slot.child.kill().unwrap();
     slot.child.wait().unwrap();
 }
+
+#[test]
+fn safe_mode_cancels_worker_and_drops_pending_catalog_and_enrollment() {
+    let mut app = offline_app();
+    app.operating_mode = OperatingMode::ClassicElectron;
+    app.session.start(RunKind::Queue, Instant::now());
+    let signal = Arc::new(AtomicBool::new(false));
+    app.quest_stop_signal = Some(signal.clone());
+    let old = app.quests_event_tx.clone();
+    let account = app.account_cancel.clone();
+    let worker = app.worker.events.clone();
+    app.quests_loading = true;
+    app.quests_enrolling_id = Some("old".into());
+    let late = || Event::Loaded {
+        token: None,
+        quests: Err("stale".into()),
+    };
+    old.send(late()).unwrap();
+    app.set_operating_mode(OperatingMode::PhoenixNoQuests, &egui::Context::default());
+    assert!(signal.load(Ordering::Acquire));
+    assert!(account.load(Ordering::Acquire));
+    assert!(old.send(late()).is_err());
+    assert!(worker.send(late()).is_err());
+    frame(&mut app);
+    assert_eq!(app.session.kind(), None);
+    assert!(app.quests_error.is_none() && !app.quests_loading);
+    assert!(app.quests_enrolling_id.is_none());
+}
+
+#[test]
+fn safe_mode_preserves_local_rotation() {
+    let mut app = offline_app();
+    app.operating_mode = OperatingMode::ClassicElectron;
+    app.session.start(RunKind::Random, Instant::now());
+    app.set_operating_mode(OperatingMode::PhoenixNoQuests, &egui::Context::default());
+    assert_eq!(app.session.kind(), Some(RunKind::Random));
+}
+
+#[test]
+fn damaged_settings_survive_load_and_are_backed_up_before_atomic_save() {
+    let dir = std::env::temp_dir().join(format!(
+        "settings-recovery-{}-{}",
+        std::process::id(),
+        Local::now().timestamp_micros()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    std::fs::write(&path, b"{broken").unwrap();
+    assert!(AppSettings::load_from(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+    let mut settings = AppSettings::default();
+    settings.save_to(&path).unwrap();
+    settings.interval_minutes = 42;
+    settings.save_to(&path).unwrap();
+    assert_eq!(AppSettings::load_from(&path).unwrap(), settings);
+    let backup = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p != &path)
+        .unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), b"{broken");
+    std::fs::remove_file(backup).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn exited_process_is_removed_and_last_exit_stops_session() {
+    let mut app = offline_app();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    app.running_processes.push(RunningProcess {
+        child,
+        game: ActiveGame {
+            name: "exited".into(),
+            app_id: String::new(),
+            exe_name: String::new(),
+        },
+    });
+    app.session.start(RunKind::Single, Instant::now());
+    frame(&mut app);
+    assert!(app.running_processes.is_empty());
+    assert_eq!(app.session.kind(), None);
+    assert!(!app.timer_attention_pending);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_tray_stop_and_expiry_work_without_paint() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, IsWindowVisible,
+    };
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            120,
+            120,
+            0,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(hwnd, 0);
+    let ctx = egui::Context::default();
+    let mut app = offline_app();
+    app.init_tray(ctx.clone(), hwnd);
+    let tx = app
+        .tray_manager
+        .as_ref()
+        .expect("native tray")
+        .test_tx
+        .clone();
+    app.hide_to_tray(&ctx);
+    app.session
+        .start(RunKind::Single, Instant::now() - Duration::from_secs(901));
+    let runtime = DesktopApp::new(app, ctx).unwrap();
+    let wait_until = |check: fn(&GameFarmerApp) -> bool| {
+        let start = Instant::now();
+        while !check(&runtime.state.lock().unwrap()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_until(|a| a.session.kind().is_none());
+    {
+        let mut app = runtime.state.lock().unwrap();
+        assert!(app
+            .logs
+            .iter()
+            .any(|s| s.ends_with(get_i18n(app.language).log_timer_elapsed)));
+        app.session.start(RunKind::Queue, Instant::now());
+    }
+    tx.send(tray::TrayAction::StopGames).unwrap();
+    tx.send(tray::TrayAction::Hide).unwrap();
+    wait_until(|a| a.session.kind().is_none());
+    assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+    tx.send(tray::TrayAction::Show).unwrap();
+    wait_until(|a| !a.is_hidden_to_tray);
+    drop(runtime);
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn safe_mode_stops_optional_account_worker_without_killing_local_session() {
+    let mut app = offline_app();
+    app.operating_mode = OperatingMode::ClassicElectron;
+    app.session.start(RunKind::Single, Instant::now());
+    let stop = Arc::new(AtomicBool::new(false));
+    app.quest_stop_signal = Some(stop.clone());
+    app.set_operating_mode(OperatingMode::PhoenixNoQuests, &egui::Context::default());
+    assert!(stop.load(Ordering::Acquire));
+    assert_eq!(app.session.kind(), Some(RunKind::Single));
+    assert!(app.discord_token.is_none());
+}

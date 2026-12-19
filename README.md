@@ -96,6 +96,10 @@
 - **Квесты `ACHIEVEMENT_IN_ACTIVITY`:** отображают реальное число шагов (`0/4`, `0/5`), условие при наведении, автоматически принимаются в пакетном режиме и открываются кнопкой **«▶ В DISCORD»** прямо в клиенте Discord для безопасного ручного прохождения.
 
 #### 4. Настройки (`⚙`)
+- **Кеш иконок.** Здесь видны размер и число иконок. «Обновить размер» повторяет подсчёт. «Проверить и восстановить» проверяет PNG и пытается загрузить повреждённые изображения заново. При недоступной сети дождитесь подключения и повторите проверку. Для очистки нажмите «Очистить», затем «Да, очистить».
+- Подсчёт и очистка охватывают иконки, описания, отметки об отсутствии изображения и временные PNG с числовым ID. Индекс каталога `meta.json`, пользовательские игры и настройки сохраняются. Иконки загружаются заново по мере открытия карточек.
+- При переходе в безопасный режим приложение останавливает квесты и игнорирует опоздавшие ответы. Обычная локальная игра может продолжаться. В трее таймер и команды работают со скрытым окном.
+- Если `settings.json` повреждён, приложение сообщает об этом в журнале. Перед первой успешной заменой оно сохраняет исходные данные рядом в `settings.corrupt-<дата и время>.json`. Храните эту копию в тайне, как и основной файл настроек.
 - Выбор языка интерфейса (включая меню трея), масштаба UI и 2.5D параллакс-фона (`Выкл` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Царица` / `Endfield · Kay`).
 - Переключение между 3 режимами работы: *Классический (Старый Discord)*, *Phoenix · без вкладки «Квесты» (Безопасный)* и *Продвинутый Phoenix (Токен из браузера)*.
 - Просмотр, маскировка точками (`Показать / Скрыть`), проверка через Discord API и DPAPI-шифрованное хранение токена в `settings.json` (в безопасном режиме блок скрыт, а токен удаляется).
@@ -135,8 +139,8 @@
 ### 📦 Установка
 
 1. **Установщик EXE (рекомендуется):** скачайте `DiscordGameFarmer_Setup.exe` со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) и запустите — права администратора не требуются, установка выполняется в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` с ярлыками в меню «Пуск» и на Рабочем столе.
-2. **Установщик MSI:** `DiscordGameFarmer-v0.2.25-x64.msi` (стандартный пакет Windows Installer без требования UAC).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.25-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
+2. **Установщик MSI:** `DiscordGameFarmer-v0.2.26-x64.msi` (стандартный пакет Windows Installer без требования UAC).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.26-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
 
 ---
 
@@ -239,6 +243,10 @@ pwsh -File ./build_msi.ps1
 - **`ACHIEVEMENT_IN_ACTIVITY` Quests:** Displays real step counters (`0/4`, `0/5`), hover task descriptions, auto-enrollment in batch mode, and a **«▶ IN DISCORD»** button to launch the embedded activity safely inside Discord Desktop.
 
 #### 4. Settings (`⚙`)
+- **Icon cache.** View the size and icon count, refresh the figures, or select **Check and repair** to retry damaged PNGs. If the network is unavailable, retry once connected. **Clear** requires confirmation.
+- The total covers numeric game IDs with cached icons, descriptions, missing-image markers and temporary PNGs. Clearing preserves the catalog index `meta.json`, custom games and settings. Cards reload icons on demand.
+- Safe mode stops quest processing and ignores late responses. Local games can continue. Timers and tray commands work while the window is hidden.
+- Invalid settings are reported in the log. Before replacing a damaged `settings.json`, the app keeps its original bytes in `settings.corrupt-<timestamp>.json` beside the file. Keep backups private.
 - Interface language (including tray menu), UI scale, and 2.5D parallax backdrop (`Off` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Tsaritsa` / `Endfield · Kay`).
 - Switch between 3 operating modes: *Classic Mode (Old Discord)*, *Phoenix · No Quests Tab (Safe)*, and *Advanced Phoenix (Browser Token)*.
 - Masked Discord token editor (`Show / Hide`), API validation, and Windows DPAPI-encrypted persistence in `settings.json` (hidden and purged when Safe mode is active).
@@ -278,8 +286,8 @@ pwsh -File ./build_msi.ps1
 ### 📦 Installation
 
 1. **EXE Installer (recommended):** Download `DiscordGameFarmer_Setup.exe` from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) and run it (no admin UAC required; installs to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts).
-2. **MSI Installer:** `DiscordGameFarmer-v0.2.25-x64.msi` (per-user Windows Installer package).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.25-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
+2. **MSI Installer:** `DiscordGameFarmer-v0.2.26-x64.msi` (per-user Windows Installer package).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.26-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
 
 ---
 

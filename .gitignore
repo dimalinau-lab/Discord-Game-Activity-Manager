@@ -30,11 +30,13 @@ tools/
 stubs/
 updates/
 icon_cache/
+!src/icon_cache/
 
 # ==========================================
 # Local Runtime & User Data
 # ==========================================
 settings.json
+settings.corrupt-*.json
 update_check.json
 run_log.txt
 *.log
