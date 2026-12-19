@@ -3,7 +3,7 @@ use std::path::Path;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use crate::{
     anti_pause, game_matches_query, get_i18n, quest_api::{self, QuestProgressUnit, QuestTaskKind}, theme, updater::UpdateStatus,
-    AppMode, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, OperatingMode, QuestFilter, UiScale,
+    AppMode, RunKind, GameFarmerApp, GameSortMode, GameViewMode, I18n, Language, OperatingMode, QuestFilter, UiScale,
 };
 
 impl GameFarmerApp {
@@ -49,7 +49,7 @@ impl GameFarmerApp {
         if self.show_logs_drawer {
             self.render_logs_drawer(ctx, &t);
         }
-        if self.is_running && (!self.running_processes.is_empty() || self.active_quest_id.is_some()) {
+        if self.session.kind().is_some() && (!self.running_processes.is_empty() || self.active_quest_id.is_some()) {
             let strip_panel = egui::Frame::none()
                 .fill(theme::BG_BASE)
                 .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 8.0, bottom: 4.0 });
@@ -123,7 +123,7 @@ impl GameFarmerApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
 
-                    if self.is_running {
+                    if self.session.kind().is_some() {
                         let count = self.running_processes.len();
                         let status_text = if count == 1 {
                             t.active_single.to_string()
@@ -462,7 +462,9 @@ impl GameFarmerApp {
 
         active_frame.show(ui, |ui| {
             let total_secs = (self.interval_minutes as u64) * 60;
-            let elapsed_secs = self.batch_started_at.map_or(0, |t| t.elapsed().as_secs());
+            let now = std::time::Instant::now();
+            let elapsed_secs = self.session.elapsed(now).as_secs();
+            let total_seconds = self.session.total(now).as_secs();
             let progress = if total_secs > 0 {
                 (elapsed_secs as f32 / total_secs as f32).clamp(0.0, 1.0)
             } else {
@@ -471,8 +473,8 @@ impl GameFarmerApp {
             let rem_secs = total_secs.saturating_sub(elapsed_secs);
             let rem_m = rem_secs / 60;
             let rem_s = rem_secs % 60;
-            let total_h = self.total_seconds_farmed / 3600;
-            let total_m = (self.total_seconds_farmed % 3600) / 60;
+            let total_h = total_seconds / 3600;
+            let total_m = (total_seconds % 3600) / 60;
 
             ui.horizontal(|ui| {
                 let text_w = (ui.available_width() - 130.0).max(120.0);
@@ -488,7 +490,7 @@ impl GameFarmerApp {
                                 .as_deref()
                                 .and_then(|qid| self.quests_list.iter().find(|q| q.quest_id == qid))
                                 .map(|q| q.quest_name.as_str())
-                                .unwrap_or(if self.batch_all_quests_running {
+                                .unwrap_or(if self.session.kind() == Some(RunKind::Queue) {
                                     t.quest_btn_all_quests
                                 } else {
                                     "Discord Quest"
@@ -710,7 +712,7 @@ impl GameFarmerApp {
                         self.last_search_query.clear();
                     }
 
-                    let dur_label = if self.interval_minutes >= 60 && self.interval_minutes % 60 == 0 {
+                    let dur_label = if self.interval_minutes >= 60 && self.interval_minutes.is_multiple_of(60) {
                         format!("{} {}", self.interval_minutes / 60, t.hour_short)
                     } else {
                         format!("{} {}", self.interval_minutes, t.min_short)
@@ -1216,7 +1218,7 @@ impl GameFarmerApp {
 
                     // 4. Кнопки запуска и прогресс
                     ui.horizontal_wrapped(|ui| {
-                        let is_batch_active = self.is_running && self.app_mode == AppMode::RandomBatch;
+                        let is_batch_active = self.session.kind() == Some(RunKind::Random);
                         let start_title = if is_batch_active {
                             t.btn_change_random.to_uppercase()
                         } else {
@@ -1236,14 +1238,13 @@ impl GameFarmerApp {
                             }
                         }
 
-                        if !self.farmed_history_names.is_empty() {
-                            if ui
-                                .add_sized(Vec2::new(82.0, 34.0), theme::outline_button(&t.btn_reset_farmed.to_uppercase(), theme::TEXT_SECONDARY))
-                                .clicked()
-                            {
-                                self.farmed_history_names.clear();
-                                self.add_log(t.log_history_reset);
-                            }
+                        if !self.farmed_history_names.is_empty()
+                            && ui
+                            .add_sized(Vec2::new(82.0, 34.0), theme::outline_button(&t.btn_reset_farmed.to_uppercase(), theme::TEXT_SECONDARY))
+                            .clicked()
+                        {
+                            self.farmed_history_names.clear();
+                            self.add_log(t.log_history_reset);
                         }
 
                         ui.add_space(6.0);
@@ -1256,7 +1257,7 @@ impl GameFarmerApp {
                     });
 
                     // 5. Активная сетка процессов
-                    if self.is_running && !self.running_processes.is_empty() {
+                    if self.session.kind() == Some(RunKind::Random) && !self.running_processes.is_empty() {
                         draw_h_divider(ui);
 
                         let avail_w = ui.available_width();
@@ -1638,7 +1639,7 @@ impl GameFarmerApp {
                             ui.checkbox(&mut self.quests_hide_completed, t.quest_hide_completed);
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.batch_all_quests_running {
+                                if self.session.kind() == Some(RunKind::Queue) {
                                     if ui
                                         .add_sized(
                                             Vec2::new(136.0, 26.0),
@@ -1676,7 +1677,7 @@ impl GameFarmerApp {
                             }
                             shown_count += 1;
 
-                            let is_active = self.is_running
+                            let is_active = self.session.kind().is_some()
                                 && self.active_quest_id.as_deref() == Some(quest.quest_id.as_str());
                             let is_enrolling = self.quests_enrolling_id.as_deref()
                                 == Some(quest.quest_id.as_str());
@@ -1822,7 +1823,7 @@ impl GameFarmerApp {
                                                 ),
                                                 QuestProgressUnit::PlayMinutes => {
                                                     let cur_min = cur_secs / 60;
-                                                    let tgt_min = (target + 59) / 60;
+                                                    let tgt_min = target.div_ceil(60);
                                                     format!(
                                                         "{} · {}/{} {} ({}%)",
                                                         quest.game_title,
@@ -2914,20 +2915,19 @@ impl GameFarmerApp {
                             ));
                         }
 
-                        if self.discord_token.is_some() {
-                            if ui
-                                .add_enabled(
-                                    !token_busy,
-                                    theme::outline_button(t.phoenix_modal_use_saved_btn, theme::ACTIVE_GREEN_TEXT)
-                                        .min_size(Vec2::new(195.0, 30.0)),
-                                )
-                                .clicked()
-                            {
-                                self.pending_phoenix_activate = false;
-                                self.show_phoenix_token_modal = false;
-                                self.phoenix_guide_zoomed = false;
-                                self.set_operating_mode(OperatingMode::PhoenixAdvanced, ctx);
-                            }
+                        if self.discord_token.is_some()
+                            && ui
+                            .add_enabled(
+                                !token_busy,
+                                theme::outline_button(t.phoenix_modal_use_saved_btn, theme::ACTIVE_GREEN_TEXT)
+                                    .min_size(Vec2::new(195.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.pending_phoenix_activate = false;
+                            self.show_phoenix_token_modal = false;
+                            self.phoenix_guide_zoomed = false;
+                            self.set_operating_mode(OperatingMode::PhoenixAdvanced, ctx);
                         }
 
                         if ui
@@ -3429,7 +3429,7 @@ fn render_game_grid_card(
             *should_stop = true;
         }
     } else {
-        let launch_label = if interval_minutes >= 60 && interval_minutes % 60 == 0 {
+        let launch_label = if interval_minutes >= 60 && interval_minutes.is_multiple_of(60) {
             t.btn_launch_card_h.replace("{}", &(interval_minutes / 60).to_string())
         } else {
             t.btn_launch_card_m.replace("{}", &interval_minutes.to_string())
@@ -3492,7 +3492,7 @@ fn render_game_list_row(
                     *should_stop = true;
                 }
             } else {
-                let label = if interval_minutes >= 60 && interval_minutes % 60 == 0 {
+                let label = if interval_minutes >= 60 && interval_minutes.is_multiple_of(60) {
                     t.btn_launch_row_h.replace("{}", &(interval_minutes / 60).to_string())
                 } else {
                     t.btn_launch_row_m.replace("{}", &interval_minutes.to_string())
@@ -3739,7 +3739,9 @@ fn render_compact_slider<Num: egui::emath::Numeric>(
             let visuals = ui.visuals_mut();
             visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 62, 74);
             visuals.selection.bg_fill = Color32::from_rgb(205, 210, 220);
-            let mut slider = egui::Slider::new(value, range).trailing_fill(true);
+            let mut slider = egui::Slider::new(value, range)
+                .clamping(egui::SliderClamping::Edits)
+                .trailing_fill(true);
             if !suffix.is_empty() {
                 slider = slider.suffix(suffix);
             }

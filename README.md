@@ -79,16 +79,19 @@
 - Позволяет выбрать любую игру из каталога через строку поиска, в виде сетки (`⊞`) или списка (`☰`), либо запустить случайную игру (`СЛУЧАЙНАЯ`).
 - По нажатию кнопки **«ЗАПУСТИТЬ (X М)»** игра активируется в Discord (процесс + IPC).
 - По истечении выбранного времени активность автоматически снимается, а процесс завершается.
+- Таймер завершает сеанс. Проверяйте выполнение квеста и доступность награды в Discord. Счётчик суммирует время активных сеансов, включая задержки отрисовки и исключая паузы между запусками.
 
 #### 2. Вкладка «АВТОФАРМ»
 - Автоматический режим для прокачки статистики уникальных игр в профиле и поддержания активности.
 - Программа случайно выбирает пачку из `N` игр (из всего каталога или только из избранного) и запускает их параллельно.
 - Таймер ротации автоматически сменяет пачки с заданным интервалом (`5–20 мин`), а отдельную игру в активной пачке можно заменить в один клик.
+- Ротация продолжается при переходе на другие вкладки и в настройки. Если подходящей замены нет или новый процесс не запустился, текущая игра остаётся в пачке.
 
 #### 3. Вкладка «КВЕСТЫ»
 - Показывает активные, доступные и завершённые квесты вашего аккаунта Discord с наградами (`Orbs`, декорации и др.) и прогресс-барами (скрывается в безопасном режиме без токена).
 - **Фильтры:** `ВСЕ`, `ДОСТУПНЫЕ`, `ВИДЕО`, `ИГРОВЫЕ` и переключатель `Скрыть выполненные`.
 - **Видео-квесты:** принятие и автоматическое воспроизведение прогресса в темпе `~1.25x` (`8–10 сек` каждые `~6.4–8.0 сек` с буфером `+6 сек`), а также кнопка **«▶ ПРОЙТИ ВСЕ КВЕСТЫ»** для последовательного прохождения всех доступных видео- и игровых квестов с детекцией застоя, баннером итогов и уведомлением в трее.
+- После пяти ошибок отправки прогресса подряд одиночный видеоквест останавливается, причина остаётся в журнале. После перезапуска очереди события и сообщения предыдущего запуска игнорируются.
 - **Игровые квесты:** автоматический подбор `.exe`-заглушки из каталога (или быстрая привязка кнопкой `+ .EXE` прямо на карточке), запуск IPC активности и фоновый `heartbeat` каждые 30 сек. Если квест поддерживает оба варианта (`ВИДЕО` или `ИГРА`), на карточке доступны обе кнопки.
 - **Квесты `ACHIEVEMENT_IN_ACTIVITY`:** отображают реальное число шагов (`0/4`, `0/5`), условие при наведении, автоматически принимаются в пакетном режиме и открываются кнопкой **«▶ В DISCORD»** прямо в клиенте Discord для безопасного ручного прохождения.
 
@@ -132,15 +135,15 @@
 ### 📦 Установка
 
 1. **Установщик EXE (рекомендуется):** скачайте `DiscordGameFarmer_Setup.exe` со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) и запустите — права администратора не требуются, установка выполняется в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` с ярлыками в меню «Пуск» и на Рабочем столе.
-2. **Установщик MSI:** `DiscordGameFarmer-v0.2.24-x64.msi` (стандартный пакет Windows Installer без требования UAC).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.24-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
+2. **Установщик MSI:** `DiscordGameFarmer-v0.2.25-x64.msi` (стандартный пакет Windows Installer без требования UAC).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.25-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
 
 ---
 
 ### 🛠️ Сборка из исходников
 
 Требования:
-- Установленный компилятор [Rust](https://rustup.rs/) (версия 1.75+).
+- Установленный компилятор [Rust](https://rustup.rs/) (зависимости требуют как минимум 1.90, сборка проверена на 1.99.1).
 - ОС Windows 10/11 (x64).
 
 ```bash
@@ -151,8 +154,12 @@ cd Discord-Game-Activity-Manager
 # Сборка оптимизированного релиза (build.rs автоматически соберёт dummy_game.exe при первом запуске)
 cargo build --release --bin dummy_game --bin discord-game-farmer
 
-# Запуск модульных тестов
-cargo test
+# Проверка кода и запуск тестов
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Сборка MSI для Windows x64 в PowerShell
+pwsh -File ./build_msi.ps1
 
 # Бинарники появятся в target/release/
 # - discord-game-farmer.exe
@@ -216,15 +223,18 @@ cargo test
 - Search any Discord title in grid (`⊞`) or list (`☰`) view, filter by favorites (`★`), or hit **«RANDOM»** to launch a random game.
 - Hit **«LAUNCH (X M)»** to run the game activity (stub process + Discord IPC).
 - The timer automatically clears presence and terminates processes once the session expires.
+- Check Discord for quest completion and reward availability. The timer only ends the session. Total active time includes delays between frames and excludes idle time between runs.
 
 #### 2. «AUTO FARM» Tab
 - Automatic mode to rotate batches of `N` verified games (from the full catalog or favorites only).
 - Rotates batches automatically on the configured interval (`5–20 min`), with single-click replacement for individual games in the active batch.
+- Rotation continues on other tabs and in Settings. The current game stays in the batch if no replacement is available or the new process fails to start.
 
 #### 3. «QUESTS» Tab
 - Displays active, available, and completed Discord quests with reward badges (`Orbs`, decorations, etc.) and live progress bars (hidden in Safe No-Quests Phoenix mode).
 - **Filters:** `ALL`, `AVAILABLE`, `VIDEO`, `PLAY` plus a `Hide completed` toggle.
 - **Video Quests:** Enrolls and reports playback progress at `~1.25x` pacing (`8–10s` steps every `~6.4–8.0s` with a `+6s` enrollment drift buffer), with a **«▶ COMPLETE ALL QUESTS»** button to process all pending video and play quests sequentially with stall detection, rewards summary banner, and tray notifications.
+- A single video quest stops after five consecutive progress reporting errors and logs the reason. Restarting the queue discards events and messages from the previous run.
 - **Play / Activity Quests:** Automatically pairs the matching `.exe` stub (or offers an inline `+ .EXE` button when missing from the catalog) with Discord IPC and background quest heartbeats every 30s. Quests offering both Video and Play options show both launch buttons.
 - **`ACHIEVEMENT_IN_ACTIVITY` Quests:** Displays real step counters (`0/4`, `0/5`), hover task descriptions, auto-enrollment in batch mode, and a **«▶ IN DISCORD»** button to launch the embedded activity safely inside Discord Desktop.
 
@@ -268,15 +278,15 @@ cargo test
 ### 📦 Installation
 
 1. **EXE Installer (recommended):** Download `DiscordGameFarmer_Setup.exe` from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) and run it (no admin UAC required; installs to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts).
-2. **MSI Installer:** `DiscordGameFarmer-v0.2.24-x64.msi` (per-user Windows Installer package).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.24-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
+2. **MSI Installer:** `DiscordGameFarmer-v0.2.25-x64.msi` (per-user Windows Installer package).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.25-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
 
 ---
 
 ### 🛠️ Building from Source
 
 Prerequisites:
-- [Rust toolchain](https://rustup.rs/) (stable 1.75+).
+- [Rust toolchain](https://rustup.rs/) (dependencies require at least 1.90, build tested on 1.99.1).
 - Windows 10/11 (x64).
 
 ```bash
@@ -287,8 +297,12 @@ cd Discord-Game-Activity-Manager
 # Build optimized release binaries (build.rs automatically ensures dummy_game.exe on clean clones)
 cargo build --release --bin dummy_game --bin discord-game-farmer
 
-# Run unit tests
-cargo test
+# Check all targets and run tests
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Build the Windows x64 MSI in PowerShell
+pwsh -File ./build_msi.ps1
 
 # Binaries located at target/release/:
 # - discord-game-farmer.exe

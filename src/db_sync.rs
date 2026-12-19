@@ -246,7 +246,7 @@ pub fn merge_games(
         added_count += 1;
     }
 
-    merged.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    merged.sort_by_key(|a| a.name.to_lowercase());
     let mut seen = HashSet::new();
     merged.retain(|g| seen.insert(g.name.to_lowercase()));
 

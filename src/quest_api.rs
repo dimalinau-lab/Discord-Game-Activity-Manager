@@ -458,6 +458,7 @@ pub enum QuestsSyncEvent {
         enrolled_at_unix: i64,
         result: Result<(), String>,
     },
+    VideoFinished(Result<bool, String>),
     ProgressUpdated {
         quest_id: String,
         task_kind: QuestTaskKind,
@@ -1054,6 +1055,22 @@ fn run_video_quest_loop(
     event_sender: &Sender<QuestsSyncEvent>,
     ctx: &egui::Context,
 ) -> Result<bool, String> {
+    track_video_progress(
+        quest, stop_signal, status_sender, event_sender, ctx,
+        |ms| sleep_interruptible(stop_signal, ms),
+        |ts| send_video_progress(token, &quest.quest_id, ts),
+    )
+}
+
+fn track_video_progress(
+    quest: &DiscordQuestItem,
+    stop_signal: &AtomicBool,
+    status_sender: &Sender<String>,
+    event_sender: &Sender<QuestsSyncEvent>,
+    ctx: &egui::Context,
+    mut wait: impl FnMut(u64) -> bool,
+    mut report: impl FnMut(f64) -> Result<(u64, bool), String>,
+) -> Result<bool, String> {
     let Some(ref vtask) = quest.video_task else {
         return Err("missing video task".to_string());
     };
@@ -1061,7 +1078,7 @@ fn run_video_quest_loop(
     let start_secs = vtask.current_seconds.min(target);
     let mut cur_secs = start_secs;
     if cur_secs >= target {
-        return Ok(true);
+        return quest.completed.then_some(true).ok_or_else(|| "Refresh quest status in Discord".to_string());
     }
 
     let watch_started = std::time::Instant::now();
@@ -1087,7 +1104,7 @@ fn run_video_quest_loop(
             base_wait_ms
         };
 
-        if !sleep_interruptible(stop_signal, wait_ms) {
+        if !wait(wait_ms) {
             return Ok(false);
         }
 
@@ -1104,7 +1121,7 @@ fn run_video_quest_loop(
             continue;
         }
 
-        match send_video_progress(token, &quest.quest_id, desired_ts) {
+        match report(desired_ts) {
             Ok((server_val, completed)) => {
                 consecutive_errors = 0;
                 cur_secs = if server_val > 0 {
@@ -1112,12 +1129,15 @@ fn run_video_quest_loop(
                 } else {
                     (desired_ts.floor() as u64).min(target)
                 };
+                let is_done = completed || server_val >= target;
+                if !is_done && cur_secs >= target {
+                    return Err("Discord did not confirm video progress".to_string());
+                }
                 let pct = ((cur_secs * 100) / target).min(100);
                 let _ = status_sender.send(format!(
                     "{}: {}/{}s ({}%)",
                     quest.quest_name, cur_secs, target, pct
                 ));
-                let is_done = completed || cur_secs >= target;
                 let _ = event_sender.send(QuestsSyncEvent::ProgressUpdated {
                     quest_id: quest.quest_id.clone(),
                     task_kind: QuestTaskKind::WatchVideo,
@@ -1136,13 +1156,13 @@ fn run_video_quest_loop(
                 if consecutive_errors >= 5 {
                     return Err(e);
                 }
-                if !sleep_interruptible(stop_signal, 4000) {
+                if !wait(4000) {
                     return Ok(false);
                 }
             }
         }
     }
-    Ok(cur_secs >= target)
+    Ok(false)
 }
 
 pub fn spawn_video_quest_worker(
@@ -1154,7 +1174,11 @@ pub fn spawn_video_quest_worker(
     ctx: egui::Context,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let _ = run_video_quest_loop(&token, &quest, &stop_signal, &status_sender, &event_sender, &ctx);
+        let result = run_video_quest_loop(
+            &token, &quest, &stop_signal, &status_sender, &event_sender, &ctx,
+        );
+        let _ = event_sender.send(QuestsSyncEvent::VideoFinished(result));
+        ctx.request_repaint();
     })
 }
 
@@ -1800,7 +1824,7 @@ pub fn spawn_quest_heartbeat_worker_with_events(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut cur_secs = quest.current_seconds;
-        let pct = if quest.target_seconds > 0 { (cur_secs * 100) / quest.target_seconds } else { 0 };
+        let pct = (cur_secs * 100).checked_div(quest.target_seconds).unwrap_or(0);
         let _ = status_sender.send(format!(
             "{}/{} sec ({}%)", cur_secs, quest.target_seconds, pct
         ));
@@ -1820,11 +1844,7 @@ pub fn spawn_quest_heartbeat_worker_with_events(
             match send_heartbeat(&token, &quest.quest_id, &quest.app_id, &quest.task_key, false) {
                 Ok(val) => {
                     cur_secs = val;
-                    let pct = if quest.target_seconds > 0 {
-                        (cur_secs * 100) / quest.target_seconds
-                    } else {
-                        100
-                    };
+                    let pct = (cur_secs * 100).checked_div(quest.target_seconds).unwrap_or(100);
                     let _ = status_sender.send(format!(
                         "{}/{} sec ({}%)", cur_secs, quest.target_seconds, pct
                     ));
@@ -1861,6 +1881,35 @@ pub fn spawn_quest_heartbeat_worker_with_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_stops_after_five_consecutive_errors() {
+        let payload = serde_json::json!({"quests": [{
+            "id": "video",
+            "config": {
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Video"},
+                "task_config_v2": {"tasks": {"WATCH_VIDEO": {"target": 60}}}
+            },
+            "user_status": null
+        }]});
+        let quest = parse_quests_payload(&payload).pop().unwrap();
+        let (logs, _log_rx) = std::sync::mpsc::channel();
+        let (events, rx) = std::sync::mpsc::channel();
+        let mut attempts = 0;
+        let result = track_video_progress(
+            &quest, &AtomicBool::new(false), &logs, &events, &egui::Context::default(),
+            |_| true,
+            |_| {
+                attempts += 1;
+                assert!(attempts <= 5);
+                Err("offline".into())
+            },
+        );
+        assert_eq!(attempts, 5);
+        assert_eq!(result, Err("offline".into()));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn parse_quests_payload_extracts_play_video_and_filters_expired() {
