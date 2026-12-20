@@ -1220,10 +1220,6 @@ pub struct AllQuestsBatchConfig {
     pub event_sender: Sender<QuestsSyncEvent>,
     pub discord_ipc: crate::discord_ipc::DiscordIpc,
     pub job_handle_raw: isize,
-    pub main_hwnd: isize,
-    pub tray_notifier: Option<crate::tray::TrayNotifier>,
-    pub tray_notify_title: String,
-    pub tray_notify_body_template: String,
     pub stall_skip_reason: String,
     pub achievement_skip_reason: String,
     pub ctx: egui::Context,
@@ -1590,21 +1586,12 @@ pub fn spawn_all_quests_worker(mut cfg: AllQuestsBatchConfig) -> thread::JoinHan
             quest_id: None,
             active_label: None,
         });
-        let count = completed_quests.len();
         let _ = cfg.event_sender.send(QuestsSyncEvent::AllQuestsFinished {
             completed_quests,
             skipped_quests,
             stopped_early,
         });
 
-        if !stopped_early && count > 0 && !crate::is_window_visible_and_unminimized(cfg.main_hwnd) {
-            if let Some(ref notifier) = cfg.tray_notifier {
-                let body = cfg
-                    .tray_notify_body_template
-                    .replace("{1}", &count.to_string());
-                notifier.show_balloon(&cfg.tray_notify_title, &body);
-            }
-        }
         cfg.ctx.request_repaint();
     })
 }

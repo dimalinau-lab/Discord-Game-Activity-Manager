@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Version-v0.2.29-5865F2" alt="Version v0.2.29" />
   <img src="https://img.shields.io/badge/Rust-2021_Edition-orange?logo=rust" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/GUI-egui_0.29-blue" alt="egui" />
   <img src="https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows" alt="Platform Windows" />
@@ -46,6 +47,7 @@
   - Удобный поиск с автоподбором по русским и английским синонимам (`COD`, `GTA`, `Dota`, `Варкрафт`, `Геншин`, `Пет Пленет` и др.), а также избранные игры (`★`) и сортировка (`А–Я`, `Я–А`, `Избранные сверху`, `С .EXE сверху`).
 - 🖼️ **Каскадная подгрузка иконок:**
   - Иконки и описания подтягиваются асинхронно из кэша `detectable` (`icon_hash` и `cover_image_hash`), Discord RPC API и Steam-обложек (с обрезкой в квадратный PNG) и кэшируются локально в `icon_cache/`.
+  - Если картинки нет, приложение проверяет известные обложки по ID и ищет публичное название игры в Microsoft Store и Steam. Названия пользовательских игр не отправляются. Если совпадений нет, остаются инициалы. Повторный поиск доступен через сутки; временные сбои сети допускают повторную попытку через 5 секунд без записи суточной отметки. Исправные локальные PNG открываются без запросов к сети.
 - 🛡️ **Защита ПК, системный трей и анти-пауза квестов:**
   - Процессы-заглушки потребляют **0% CPU** и **~1.5 МБ RAM**.
   - **Smart Protection:** программа автоматически сканирует запущенные на ПК процессы и исключает из ротации игры, в которые вы реально играете (CS2, Dota, Steam и т.д.).
@@ -53,7 +55,7 @@
 - 🔐 **3 режима работы и безопасное хранение токена (Windows DPAPI):**
   - **Классический режим (Старый Discord · не Phoenix):** автоматически считывает локальную сессию (`DPAPI + AES-GCM`) и открывает вкладку «Квесты».
   - **Phoenix · Без вкладки «Квесты» (Безопасный):** не использует токен и скрытые запросы в API; вкладка «Квесты» и блок токена скрываются, а сохранённый токен удаляется из `settings.json`.
-  - **Продвинутый Phoenix (Токен из браузера):** открывает пошаговую инструкцию со скриншотами, предупреждением о рисках, автоматической очисткой кавычек и проверкой через Discord API. Токен шифруется в `settings.json` через **Windows DPAPI** и скрывается точками в интерфейсе.
+  - **Продвинутый Phoenix (Токен из браузера):** открывает пошаговую инструкцию со скриншотами, предупреждением о рисках, автоматической очисткой кавычек и проверкой через Discord API. При включённом сохранении токен шифруется в `settings.json` через **Windows DPAPI** и скрывается точками в интерфейсе.
 - 🎯 **Вкладка «КВЕСТЫ» (Игры, Видео и Активности):**
   - Синхронизация квестов аккаунта из `/quests/@me` и промо-плейсментов `/quests/get-decisions`.
   - Поддержка видео-квестов (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) с умеренным ускорением **~1.25x** (шаг `8–10 сек` каждые `~6.4–8.0 сек`, буфер `+6 сек` и паузы `3–5.5 сек` между квестами), игровых квестов и активностей (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`).
@@ -102,8 +104,19 @@
 - Если `settings.json` повреждён, приложение сообщает об этом в журнале. Перед первой успешной заменой оно сохраняет исходные данные рядом в `settings.corrupt-<дата и время>.json`. Храните эту копию в тайне, как и основной файл настроек.
 - Выбор языка интерфейса (включая меню трея), масштаба UI и 2.5D параллакс-фона (`Выкл` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Царица` / `Endfield · Kay`).
 - Переключение между 3 режимами работы: *Классический (Старый Discord)*, *Phoenix · без вкладки «Квесты» (Безопасный)* и *Продвинутый Phoenix (Токен из браузера)*.
-- Просмотр, маскировка точками (`Показать / Скрыть`), проверка через Discord API и DPAPI-шифрованное хранение токена в `settings.json` (в безопасном режиме блок скрыт, а токен удаляется).
-- Включение/отключение защиты запущенных на ПК игр, сворачивания в трей и автозапуска с Windows (`--autostart`).
+- **Боковое меню** — кнопка ☰ раскрывает подписи, «Свернуть» оставляет значки. Выбор запоминается на этом компьютере. При ширине меньше 690 точек меню компактное. Фон и непрозрачность меню совпадают с основными панелями, текущий раздел выделен цветом акцента. В нижней строке отображается состояние, подробности доступны по кнопке журнала. В «Автофарме» полоса и таймер показывают время до следующей смены игр. Из трея можно открыть настройки, статистику и переключить звук.
+- **Каталог** запоминает вид (сетка / список) и сортировку; переключение вида сохраняет загруженные обложки, а поиск учитывает несколько слов и отдельные числа в названии игры. Если ничего не найдено, можно сбросить поиск и фильтр избранного одной кнопкой.
+- **Настройки** показывают группы изменений перед загрузкой профиля. Повреждённые файлы защищены от перезаписи. После исправления нажмите «Перечитать профили». В разделе «Внешний вид» можно сбросить оформление отдельно.
+- **Статистика** — время работы программы, график запусков за 7 или 30 дней, итоги за период, календарь с переходом к прошлым месяцам и топ-10. Учёт начинается с v0.2.28. В `activity.json` сохраняются секунды работы, даты, счётчики и числовые ID игр. Запуски без ID учитываются только на графике и в календаре. В режиме стримера названия скрыты.
+- **Внешний вид** — четыре акцентных цвета и непрозрачность панелей от 45 до 100 %. Акцент применяется к навигации, основным кнопкам, ползункам и календарю. Ползунок непрозрачности меняет также заливку карточек, графика, диагностики и неактивных кнопок. Текст и цветовые индикаторы остаются непрозрачными.
+- **Локальные профили** — откройте «Кеш и данные», сохраните параметры в один из трёх слотов или загрузите копию и подтвердите применение. `preferences-backup.json` хранит последнюю версию переносимых параметров, `preferences-previous.json` — предыдущую. Аккаунт, история, статистика и параметры запуска Windows исключены.
+- **Поиск** — Ctrl+F фильтрует восемь разделов, Escape очищает запрос. На узком экране меню расположено сверху.
+- **Конфиденциальность** — для новых профилей токен действует только в текущем сеансе. Хранение через Windows DPAPI включается отдельно. Старые профили с сохранённым токеном сохраняют этот выбор. Раскрытие требует подтверждения и ограничено 10 секундами. Режим стримера скрывает журнал и запрещает раскрытие.
+- **Диагностика** — состояние клиента, IPC, каталога, настроек и кеша. В отчёт не попадают журнал, пути и данные аккаунта.
+- **Запуск** — отдельно настраиваются регистрация в Windows, запуск в трее и запуск ротации при входе (`--autostart`). Ротация по умолчанию отключена. Закрытие в трей и защита запущенных игр остаются независимыми.
+- **Производительность** — 15, 30, 60 или 120 кадров/с для фона. Экономичный режим отключает параллакс и запрашивает перерисовку каждые 200 мс в простое.
+- **Кеш и данные** — здесь находятся управление кешем и перенос настроек. Для переноса создайте новый JSON через экспорт. Профиль не включает токен, историю, автозапуск или режим работы. Не передавайте `settings.json` и его резервные копии.
+- **Уведомления** — таймер, окончание очереди, ошибки связи и обновления включаются по отдельности. Доступны громкость и тихие часы. Одинаковое начало и окончание отключают уведомления на весь день.
 - Включение/отключение анти-паузы видео (для старого Discord) и перезапуск Discord в один клик.
 - Проверка и установка обновлений с GitHub в один клик.
 
@@ -122,7 +135,7 @@
 | **2. «КАТАЛОГ» и «АВТОФАРМ» (Local IPC + `.exe`-заглушка)** | Подключается к локальному pipe `\\.\pipe\discord-ipc-0` (`SET_ACTIVITY`) и запускает процесс-заглушку `dummy_game.exe` с нужным именем `.exe`. | **Низкий** | Имитация присутствия игры (Rich Presence). Редкие санкции; возможен конфликт, если запущена реальная онлайн-игра с античитом с похожим процессом. | Включайте защиту «Игнорировать игры, запущенные на ПК»; не ставьте слишком частую ротацию (`5 мин` с большим пулом лучше, чем постоянные переключения каждые пару секунд) и выключайте перед запуском соревновательных игр с kernel-античитами. |
 | **3. Игровые квесты в Безопасном режиме (ручной `enroll` + заглушка)** | Вы сами нажимаете «Принять» в Discord, запускаете игру-заглушку здесь, а `heartbeat` шлёт сам клиент Discord. | **Низкий** | Discord видит локальный процесс-заглушку с нужным `.exe` именем и стандартную телеметрию клиента. | Запускайте по одному квесту на реальное требуемое время (обычно 15 мин), после завершения останавливайте процесс. |
 | **4. Классический режим (автоизвлечение токена из LevelDB)** | Читает зашифрованный локальный токен из `%APPDATA%\discord*\Local Storage\leveldb` (DPAPI + AES-GCM) и обращается к `/quests/@me`, `/enroll`, `/heartbeat`, `/video-progress`. | **Средний / Высокий** | Автоматизация через пользовательский токен (self-botting) запрещена ToS; возможны предупреждения, временная блокировка квестов (обычно ~14 дней) или ограничения аккаунта при аномальной активности. | Не используйте на критически важных аккаунтах; проверяйте частоту запросов; при работе только с обычными игровыми квестами переключайтесь в Безопасный режим. |
-| **5. Продвинутый Phoenix (ручной ввод токена из браузера)** | Хранит введённый токен в `settings.json` (зашифрованным через **Windows DPAPI**) и использует его для тех же Quest API запросов. | **Средний / Высокий** | Аналогично классическому режиму + риск компрометации токена, если вы случайно передадите `settings.json` вместе с профилем Windows или вставите токен на стороннем сайте. | Никому не передавайте свой токен; используйте встроенное шифрование DPAPI; для отключения сотрите токен / перейдите в Безопасный режим (токен удалится автоматически). |
+| **5. Продвинутый Phoenix (ручной ввод токена из браузера)** | По выбору пользователя хранит введённый токен в `settings.json` (зашифрованным через **Windows DPAPI**) и использует его для тех же Quest API запросов. | **Средний / Высокий** | Аналогично классическому режиму + риск компрометации токена, если вы случайно передадите `settings.json` вместе с профилем Windows или вставите токен на стороннем сайте. | Никому не передавайте свой токен; используйте встроенное шифрование DPAPI; для отключения сотрите токен / перейдите в Безопасный режим (токен удалится автоматически). |
 | **6. Игровые квесты с API-heartbeat (`PLAY_ON_DESKTOP` / `PLAY_ACTIVITY`)** | Запускает `.exe`-заглушку + IPC и шлёт `POST /quests/{id}/heartbeat` каждые `30 сек` до достижения цели. | **Средний** | При завышенной частоте, сбое заглушки или одновременных сессиях возможна детекция аномалии. | Программа сама ограничивает темп (`30 сек`), сбрасывает застой после 4 пустых ответов и не запускает несколько квестов параллельно. |
 | **7. Видео-квесты (`WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE`, `~1.25x`)** | Шлёт `POST /quests/{id}/video-progress` шагами `8–10 сек` раз в `~6.4–8.0 сек` (буфер `+6 сек` после `enroll`), в пакетном режиме — паузы `3–5.5 сек` между квестами. | **Средний / Высокий** | Передача прогресса быстрее `1x` и без реального видеоплеера может помечаться антифродом Discord как *Inauthentic Engagement* (ограничение доступа к квестам / бан квестов). | Не запускайте десятки квестов подряд без перерыва; в пакетном режиме уже вшит щадящий темп `~1.25x` и случайные задержки (jitter), но риск выше, чем при реальном просмотре в клиенте. |
 | **8. Квесты `ACHIEVEMENT_IN_ACTIVITY` (мини-игры `discordsays.com`)** | Программа **только** читает шаги (`0/4`, `0/5`), делает `enroll` и открывает квест в клиенте Discord кнопкой **«▶ В DISCORD»**. | **Минимальный** *(в нашей реализации)* | При ручном запуске через клиент Discord риска нет. *(Попытки авто-подмены через OAuth2 `/oauth2/authorize` и фейковые запросы на `discordsays.com` несут **критический риск** бана — поэтому сознательно не реализованы.)* | Проходите такие 1–2 минутные активности вручную в открывшемся окне Discord. |
@@ -132,15 +145,25 @@
 1. **Если максимальная сохранность аккаунта в приоритете:** выберите режим **«Phoenix · Без вкладки Квесты (Безопасный)»** и используйте только локальные `.exe`-заглушки + IPC, а квесты принимайте и завершайте в самом клиенте Discord.
 2. **Если используете вкладку «Квесты»:** не оставляйте программу фармить круглосуточно, не запускайте параллельно сторонние скрипты/Vencord-плагины для квестов на том же аккаунте и не делитесь файлом `settings.json`.
 3. **Защита от античитов:** при запуске реальных игр с античитом (Vanguard, EAC, BattlEye, FACEIT) полностью останавливайте фарм кнопкой **«Остановить»**.
-4. **Токен аккаунта:** никогда не вставляйте токен в открытом виде в сторонние инструменты. В этом приложении токен шифруется средствами **Windows DPAPI** (расшифровка возможна только под вашей учётной записью Windows на этом же ПК).
+4. **Токен аккаунта:** никогда не вставляйте токен в открытом виде в сторонние инструменты. При сохранении токен шифруется средствами **Windows DPAPI** (расшифровка возможна только под вашей учётной записью Windows на этом же ПК).
+
+---
+
+### 🆕 Изменения в v0.2.27–v0.2.29 (после v0.2.26)
+
+- **Центр настроек (v0.2.27):** 8 разделов с поиском (`Ctrl+F` / `Escape`), приватностью токена по умолчанию только на текущий сеанс (DPAPI — опционально, раскрытие на 10 сек), диагностикой без секретов и путей, раздельным управлением автозапуском (`--autostart`), производительностью фона (15–120 FPS + экономичный режим 200 мс), уведомлениями с тихими часами и экспортом переносимого JSON.
+- **Локальная статистика и профили (v0.2.28):** отдельная вкладка «Статистика» (`activity.json`: время работы, график 7/30 дней, календарь, топ-10 с поддержкой режима стримера), сворачиваемое боковое меню (автокомпактное ниже 690 pt), 3 слота локальных профилей и двойная резервная копия (`preferences-backup.json` / `preferences-previous.json`).
+- **Резервные обложки, оформление и устойчивость (v0.2.29):** догрузка отсутствующих обложек по известным ID и публичным названиям (Microsoft Store, Steam) с кэшем `v3` на 24 ч и повтором через 5 с при сетевом сбое; 4 акцента и единый ползунок непрозрачности панелей (45–100 %); предпросмотр отличий при применении профиля; защита повреждённых профилей и копий от перезаписи + кнопка «Перечитать профили»; сохранение вида/сортировки каталога и улучшенный пословный поиск с числами.
+- **Известный остаток ручных проверок:** [003-settings-center T009](specs/003-settings-center/tasks.md) (системный диалог выбора файла Windows, реальный звук и фактический автозапуск после входа в Windows).
 
 ---
 
 ### 📦 Установка
 
 1. **Установщик EXE (рекомендуется):** скачайте `DiscordGameFarmer_Setup.exe` со страницы [Релизов](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) и запустите — права администратора не требуются, установка выполняется в `%LOCALAPPDATA%\Programs\DiscordGameFarmer` с ярлыками в меню «Пуск» и на Рабочем столе.
-2. **Установщик MSI:** `DiscordGameFarmer-v0.2.26-x64.msi` (стандартный пакет Windows Installer без требования UAC).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.26-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
+2. **Установщик MSI:** `DiscordGameFarmer-v0.2.29-x64.msi` (стандартный пакет Windows Installer без требования UAC).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.29-portable.zip` — распакуйте в любую папку и запустите `discord-game-farmer.exe`.
+4. **Отдельный EXE и контрольные суммы:** `discord-game-farmer.exe` для прямой замены и `SHA256SUMS.txt` для проверки всех четырёх файлов.
 
 ---
 
@@ -194,6 +217,7 @@ pwsh -File ./build_msi.ps1
   - Fast search with multi-word matching and localized aliases (`COD`, `GTA`, `Warcraft`, `Genshin`, `Petit Planet`, etc.), favorites (`★`), and sorting (`Name A–Z`, `Name Z–A`, `Favorites first`, `.EXE first`).
 - 🖼️ **Cascade Icon Loader:**
   - Fetches icons and descriptions asynchronously using `detectable` hashes (`icon_hash` & `cover_image_hash`), Discord RPC API, and Steam store artwork (auto-cropped to square PNG) with local caching in `icon_cache/`.
+  - Missing icons use known covers by ID or matching public game titles from Microsoft Store and Steam. Custom titles are never sent to these stores. Unmatched games keep their initials and become eligible for another lookup after 24 hours; transient network failures retry after 5 seconds without creating a 24-hour miss marker. Valid local PNGs open offline without store requests.
 - 🛡️ **PC Protection, System Tray & Quest Video Anti-Pause:**
   - Stubs consume **0% CPU** and **~1.5 MB RAM**.
   - **Smart Protection:** Automatically scans running processes and ignores games currently played on your PC (e.g. CS2, Dota 2, Steam).
@@ -201,7 +225,7 @@ pwsh -File ./build_msi.ps1
 - 🔐 **3 Operating Modes & Windows DPAPI Token Storage:**
   - **Classic Mode (Old Discord · Not Phoenix):** Automatically reads the local client session (`DPAPI + AES-GCM`) and enables the Quests tab.
   - **Phoenix · No Quests Tab (Safe):** No token reading or hidden API requests; hides the Quests tab and token section and deletes any stored token from `settings.json`.
-  - **Advanced Phoenix (Browser Token):** Step-by-step setup modal with 4 screenshots, risk warning, automatic quote stripping, and Discord API verification. Tokens are encrypted in `settings.json` with **Windows DPAPI** and masked in the UI.
+  - **Advanced Phoenix (Browser Token):** Step-by-step setup modal with 4 screenshots, risk warning, automatic quote stripping, and Discord API verification. When saved, tokens are encrypted in `settings.json` with **Windows DPAPI** and masked in the UI.
 - 🎯 **«QUESTS» Tab (Play, Video & Activity Quests):**
   - Syncs account quests from `/quests/@me` and targeted placements `/quests/get-decisions`.
   - Supports video quests (`WATCH_VIDEO`, `WATCH_VIDEO_ON_MOBILE`) paced at a conservative **~1.25x** speed (`8–10s` steps every `~6.4–8.0s`, `+6s` enrollment buffer, and `3–5.5s` batch pauses) and desktop/activity quests (`PLAY_ON_DESKTOP`, `PLAY_ON_DESKTOP_V2`, `PLAY_ACTIVITY`).
@@ -249,8 +273,19 @@ pwsh -File ./build_msi.ps1
 - Invalid settings are reported in the log. Before replacing a damaged `settings.json`, the app keeps its original bytes in `settings.corrupt-<timestamp>.json` beside the file. Keep backups private.
 - Interface language (including tray menu), UI scale, and 2.5D parallax backdrop (`Off` / `Obsidian Phoenix` / `ZZZ · Phoenix Reffaella` / `Genshin · Tsaritsa` / `Endfield · Kay`).
 - Switch between 3 operating modes: *Classic Mode (Old Discord)*, *Phoenix · No Quests Tab (Safe)*, and *Advanced Phoenix (Browser Token)*.
-- Masked Discord token editor (`Show / Hide`), API validation, and Windows DPAPI-encrypted persistence in `settings.json` (hidden and purged when Safe mode is active).
-- Running PC game collision avoidance, minimize-to-tray, and Windows autostart (`--autostart`) toggles.
+- **Sidebar** — use ☰ to show labels or Collapse to hide them. The choice is stored locally. Below 690 points the sidebar stays compact. The sidebar shares the page backdrop and panel opacity. The selected section uses the accent color. The footer shows status, with details available in Logs. Rotation shows progress and remaining time. The tray provides shortcuts to settings, statistics and sound.
+- **Catalog** remembers layout (grid / list) and sorting, keeps loaded covers across view switches, and supports multi-word search including standalone numbers in game titles. Clear the search and favorites filter together when there are no matches.
+- **Settings** previews changes before applying a profile. Damaged profiles are protected from overwrite. Select “Reload profiles” after repairing files. Appearance can be reset separately.
+- **Statistics** — app uptime, a 7/30-day launch chart, period totals, a browsable monthly calendar and all-time top 10. Tracking starts with v0.2.28. Local `activity.json` contains seconds, dates, counts and numeric game IDs. Launches without IDs count towards daily totals only. Streamer mode hides titles.
+- **Appearance** — choose one of four accents and adjust panel opacity from 45 to 100%. Cards, the chart, diagnostics and inactive buttons follow this setting. Text and accent indicators stay opaque.
+- **Local profiles** — use Cache & data to save up to three profiles or load and confirm a backup. `preferences-backup.json` and `preferences-previous.json` store the latest and previous portable preferences. Account data, history, statistics and Windows startup options are excluded.
+- **Search** — Ctrl+F filters eight sections. Escape clears the query. Narrow windows show navigation above the content.
+- **Privacy** — new profiles keep tokens for the current session only. Windows DPAPI storage is optional. Existing profiles with a saved token retain their storage preference. Reveal requires confirmation and lasts up to 10 seconds. Streamer mode hides logs and prevents reveal.
+- **Diagnostics** — check client, IPC, catalog, settings and cache status. Reports omit logs, paths and account data.
+- **Startup** — configure Windows registration, starting in the tray and starting rotation at sign-in (`--autostart`) independently. Rotation defaults to off. Closing to tray and running-game protection remain separate.
+- **Performance** — target 15, 30, 60 or 120 FPS for background animation. Economy mode disables parallax and requests idle repaints every 200 ms.
+- **Cache & data** — manage the icon cache or export preferences to a new JSON file. Profiles exclude tokens, history, startup and operating mode. Keep `settings.json` and backups private.
+- **Notifications** — toggle timer, queue completion, connection errors and updates independently. Set volume and local quiet hours. Equal start and end times mute the entire day.
 - Discord video anti-pause toggle (old Discord client only) and one-click Discord restart.
 - One-click GitHub update check and upgrade.
 
@@ -269,7 +304,7 @@ pwsh -File ./build_msi.ps1
 | **2. «CATALOG» & «AUTO FARM» (Local IPC + `.exe` Stub)** | Connects to local pipe `\\.\pipe\discord-ipc-0` (`SET_ACTIVITY`) and spawns `dummy_game.exe` under the matching `.exe` filename. | **Low** | Local Rich Presence simulation only. Possible process-name clash if you run real anti-cheat protected online games at the same time. | Enable *"Ignore games running on PC"*, avoid hyper-aggressive rotation intervals, and stop farming before launching games with kernel anti-cheats. |
 | **3. Play Quests in Safe Mode (Manual Enroll + Stub)** | You accept the quest in Discord, run the stub here, and the official Discord client sends its own heartbeats. | **Low** | Discord sees the expected `.exe` process name and normal client telemetry. | Run one quest at a time for its natural duration (~15 min) and stop it once done. |
 | **4. Classic Mode (Local LevelDB Token Extraction)** | Reads encrypted local session token from `%APPDATA%\discord*\Local Storage\leveldb` (DPAPI + AES-GCM) and calls `/quests/@me`, `/enroll`, `/heartbeat`, `/video-progress`. | **Medium / High** | Automating endpoints with a user token constitutes self-botting under Discord ToS; anomalous patterns may trigger warnings, temporary quest bans (~14 days), or account flags. | Avoid using on high-value primary accounts; prefer Safe Mode when you only need desktop play quests. |
-| **5. Advanced Phoenix (Browser Token)** | Stores the user-supplied token in `settings.json` encrypted via **Windows DPAPI** and uses it for the same Quest API endpoints. | **Medium / High** | Same ToS exposure as Classic Mode, plus local token exposure risk if you share `settings.json` or paste your token elsewhere. | Never share your token; rely on DPAPI storage; switch back to Safe Mode to purge the token automatically. |
+| **5. Advanced Phoenix (Browser Token)** | Optionally stores the user-supplied token in `settings.json` encrypted via **Windows DPAPI** and uses it for the same Quest API endpoints. | **Medium / High** | Same ToS exposure as Classic Mode, plus local token exposure risk if you share `settings.json` or paste your token elsewhere. | Never share your token; rely on DPAPI storage; switch back to Safe Mode to purge the token automatically. |
 | **6. Play Quests via API Heartbeat (`PLAY_ON_DESKTOP` / `PLAY_ACTIVITY`)** | Runs the `.exe` stub + IPC alongside `POST /quests/{id}/heartbeat` every `30s`. | **Medium** | Anomalous heartbeat patterns or missing `.exe` stubs can trigger stalls or anti-abuse heuristics. | Keep 30s pacing (enforced), let the 4-heartbeat stall guard abort broken tasks, and run quests sequentially rather than in parallel. |
 | **7. Video Quests (`WATCH_VIDEO` / `WATCH_VIDEO_ON_MOBILE`, `~1.25x`)** | Sends `POST /quests/{id}/video-progress` in `8–10s` steps every `~6.4–8.0s` (`+6s` enroll buffer, `3–5.5s` jittered pauses between quests). | **Medium / High** | Headless progress faster than `1x` real-time without an active video player can be flagged as *Inauthentic Engagement* (quest bans / account restrictions). | Avoid running large bursts continuously; `~1.25x` pacing and jitter are built in, yet watching in Discord remains safer than API spoofing. |
 | **8. `ACHIEVEMENT_IN_ACTIVITY` Quests (`discordsays.com`)** | Only reads step progress (`0/4`, `0/5`), performs `/enroll`, and opens the quest in Discord Desktop via **«▶ IN DISCORD»**. | **Minimal** *(as implemented)* | Manual play inside Discord carries no automation risk. *(Silent OAuth2 `/oauth2/authorize` grants and forged `discordsays.com` progress requests carry **critical ban risk** and are intentionally not implemented.)* | Complete these short 1–2 minute mini-activities manually inside the Discord window. |
@@ -279,15 +314,25 @@ pwsh -File ./build_msi.ps1
 1. **Maximum account safety:** Use **«Phoenix · No Quests Tab (Safe)»** with local `.exe` stubs + IPC, and accept/claim quests directly inside Discord.
 2. **When using the Quests tab:** Avoid 24/7 farming, never stack other quest scripts/Vencord plugins simultaneously on the same account, and never share `settings.json`.
 3. **Anti-cheat hygiene:** Stop all stub processes before launching games protected by kernel anti-cheats (Vanguard, EAC, BattlEye, FACEIT).
-4. **Token security:** Tokens are encrypted via **Windows DPAPI** (`CryptProtectData`), binding decryption to your current Windows user account on that machine.
+4. **Token security:** Saved tokens are encrypted via **Windows DPAPI** (`CryptProtectData`), binding decryption to your current Windows user account on that machine.
+
+---
+
+### 🆕 Changes in v0.2.27–v0.2.29 (since v0.2.26)
+
+- **Settings Center (v0.2.27):** 8 searchable sections (`Ctrl+F` / `Escape`), session-only tokens by default (optional Windows DPAPI storage, 10s confirmed reveal), secret-free diagnostics, independent startup options (`--autostart`), backdrop performance controls (15–120 FPS + 200 ms economy mode), notifications with quiet hours, and portable JSON export.
+- **Local Statistics & Profiles (v0.2.28):** dedicated Statistics page (`activity.json`: uptime, 7/30-day launch chart, monthly calendar, all-time top 10 with streamer mode), collapsible sidebar (auto-compact below 690 pt), 3 local profile slots, and dual backups (`preferences-backup.json` / `preferences-previous.json`).
+- **Fallback Covers, Appearance & Safety (v0.2.29):** missing icon fallback via known IDs and exact public titles (Microsoft Store, Steam) with `v3` 24-hour miss markers and 5-second retry on transient failures; 4 accent colors and unified 45–100% panel opacity; profile diff preview; overwrite protection for damaged profiles/backups plus “Reload profiles”; persisted catalog layout/sorting and multi-word numeric title search.
+- **Pending manual check:** [003-settings-center T009](specs/003-settings-center/tasks.md) (native Windows file dialog, audio playback, and actual launch after Windows sign-in).
 
 ---
 
 ### 📦 Installation
 
 1. **EXE Installer (recommended):** Download `DiscordGameFarmer_Setup.exe` from [Releases](https://github.com/dimalinau-lab/Discord-Game-Activity-Manager/releases) and run it (no admin UAC required; installs to `%LOCALAPPDATA%\Programs\DiscordGameFarmer` with Start Menu and Desktop shortcuts).
-2. **MSI Installer:** `DiscordGameFarmer-v0.2.26-x64.msi` (per-user Windows Installer package).
-3. **Portable ZIP:** `DiscordGameFarmer-v0.2.26-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
+2. **MSI Installer:** `DiscordGameFarmer-v0.2.29-x64.msi` (per-user Windows Installer package).
+3. **Portable ZIP:** `DiscordGameFarmer-v0.2.29-portable.zip` — extract anywhere and launch `discord-game-farmer.exe`.
+4. **Standalone EXE & checksums:** `discord-game-farmer.exe` for direct replacement and `SHA256SUMS.txt` covering all four release files.
 
 ---
 

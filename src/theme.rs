@@ -16,7 +16,7 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 244, 246); // #F3F4F6
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 163, 175);// #9CA3AF
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(107, 114, 128);   // #6B7280
 
-pub const WHITE_BTN_BG: Color32 = Color32::from_rgb(245, 246, 248);
+
 pub const WHITE_BTN_FG: Color32 = Color32::from_rgb(12, 13, 16);
 
 pub const BANNER_BLUE_BG: Color32 = Color32::from_rgb(12, 24, 43);    // #0C182B
@@ -46,35 +46,36 @@ pub fn apply_artcraft_visuals(ctx: &egui::Context) {
     visuals.code_bg_color = BG_INPUT;
 
     visuals.window_rounding = Rounding::same(0.0);
-    visuals.menu_rounding = Rounding::same(2.0);
+    visuals.menu_rounding = Rounding::same(5.0);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
 
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.rounding = Rounding::same(2.0);
+    visuals.widgets.noninteractive.rounding = Rounding::same(5.0);
 
     visuals.widgets.inactive.bg_fill = BG_INPUT;
     visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(BTN_STROKE_W, BORDER_STRONG);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = Rounding::same(2.0);
+    visuals.widgets.inactive.rounding = Rounding::same(5.0);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(16, 18, 22);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(16, 18, 22);
     visuals.widgets.hovered.bg_stroke = Stroke::new(BTN_STROKE_W, BORDER_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.rounding = Rounding::same(2.0);
+    visuals.widgets.hovered.rounding = Rounding::same(5.0);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(34, 37, 46);
     visuals.widgets.active.bg_stroke = Stroke::new(BTN_STROKE_W, TEXT_PRIMARY);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.rounding = Rounding::same(2.0);
+    visuals.widgets.active.rounding = Rounding::same(5.0);
 
     visuals.selection.bg_fill = Color32::from_rgb(29, 78, 160);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
 
     style.visuals = visuals;
+    style.spacing.interact_size.y = 27.0;
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.scroll = egui::style::ScrollStyle {
@@ -163,50 +164,55 @@ pub fn draw_badge(ui: &mut egui::Ui, text: &str, bg: Color32, border: Color32, f
     egui::Frame::none()
         .fill(bg)
         .stroke(Stroke::new(BTN_STROKE_W, border))
-        .rounding(Rounding::same(2.0))
+        .rounding(Rounding::same(5.0))
         .inner_margin(egui::Margin::symmetric(5.0, 2.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(9.0).strong().color(fg));
+            ui.label(RichText::new(text).size(10.5).strong().color(fg));
         });
 }
 
 /// Высококонтрастная белая кнопка с чёрным жирным текстом (как "ОБНОВИТЬ ВСЕ" / "ОБНОВИТЬ").
-pub fn white_primary_button(label: &str) -> egui::Button<'_> {
+pub fn primary_button<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
+    let accent = ui.visuals().hyperlink_color;
     egui::Button::new(
         RichText::new(label)
-            .size(10.5)
+            .size(11.5)
             .strong()
             .color(WHITE_BTN_FG),
     )
-    .fill(WHITE_BTN_BG)
-    .stroke(Stroke::new(BTN_STROKE_W, WHITE_BTN_BG))
-    .rounding(Rounding::same(2.0))
+    .fill(accent)
+    .stroke(Stroke::new(BTN_STROKE_W, accent))
+    .rounding(Rounding::same(5.0))
 }
 
-/// Строгая контурная кнопка с тонкой белой окантовкой на чёрном фоне.
+pub fn catalog_fill(ui:&egui::Ui, tint:Color32) -> Color32 {
+    let [r,g,b,_] = tint.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r,g,b,ui.visuals().panel_fill.a())
+}
+
+/// Контурная кнопка наследует заливку своей панели.
 pub fn outline_button(label: &str, text_color: Color32) -> egui::Button<'_> {
     egui::Button::new(
         RichText::new(label)
-            .size(10.0)
+            .size(11.5)
             .strong()
             .color(text_color),
     )
-    .fill(BG_INPUT)
     .stroke(Stroke::new(BTN_STROKE_W, BORDER_STRONG))
-    .rounding(Rounding::same(2.0))
+    .rounding(Rounding::same(5.0))
 }
 
 /// Серая кнопка остановки/отключения в монохромном стиле интерфейса.
 pub fn gray_stop_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(
         RichText::new(label)
-            .size(10.0)
+            .size(11.5)
             .strong()
             .color(Color32::WHITE),
     )
     .fill(GRAY_BTN_BG)
     .stroke(Stroke::new(BTN_STROKE_W, GRAY_BTN_BORDER))
-    .rounding(Rounding::same(2.0))
+    .rounding(Rounding::same(5.0))
 }
 
 /// Обработка ресайза безрамочного окна за края и углы (5px зона).

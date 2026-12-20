@@ -30,7 +30,9 @@ impl GameFarmerApp {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if ctrl_f {
+        if ctrl_f && self.app_mode == AppMode::Settings {
+            self.focus_settings_search();
+        } else if ctrl_f {
             self.app_mode = AppMode::SingleGame;
             self.focus_search_requested = true;
         } else if esc_pressed {
@@ -46,7 +48,7 @@ impl GameFarmerApp {
 
         self.render_titlebar(ctx, &t);
         self.render_footer(ctx, &t);
-        if self.show_logs_drawer {
+        if self.show_logs_drawer && !self.options.streamer {
             self.render_logs_drawer(ctx, &t);
         }
         if self.session.kind().is_some() && (!self.running_processes.is_empty() || self.active_quest_id.is_some()) {
@@ -60,22 +62,39 @@ impl GameFarmerApp {
                 });
         }
 
+        // One continuous backdrop for the navigation rail and page.
+        let bounds = ctx.available_rect();
+        let background = ctx.layer_painter(egui::LayerId::background());
+        background.rect_filled(bounds, 0.0, theme::BG_BASE);
+        if self.parallax_theme.is_enabled() && !self.options.economy {
+            let offset = match self.app_mode {
+                AppMode::SingleGame => self.catalog_scroll_y,
+                AppMode::RandomBatch => self.random_batch_scroll_y,
+                AppMode::Quests => self.quests_scroll_y,
+                AppMode::Settings => self.settings_scroll_y,
+                AppMode::Statistics => 0.0,
+            };
+            self.parallax_backdrop.render(self.parallax_theme, ctx, &background, bounds, offset);
+        }
+        self.sidebar(ctx, &t);
         let central_frame = egui::Frame::none()
-            .fill(theme::BG_BASE)
+            .fill(Color32::TRANSPARENT)
             .inner_margin(egui::Margin::symmetric(16.0, 12.0));
 
         egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
 
+            self.options.style_content(ui);
             self.render_update_banner(ui, &t);
 
             // Полоса навигации и фильтров: [КАТАЛОГ | АВТОФАРМ | КВЕСТЫ] [↻] ...
-            self.render_mode_toolbar(ui, &t);
+            if matches!(self.app_mode, AppMode::SingleGame | AppMode::Quests) { self.render_mode_toolbar(ui, &t); }
 
             match self.app_mode {
                 AppMode::SingleGame => self.render_single_game_tab(ui, &t),
                 AppMode::RandomBatch => self.render_random_batch_tab(ui, &t),
                 AppMode::Quests => self.render_quests_tab(ui, &t),
+                AppMode::Statistics => self.statistics_ui(ui),
                 AppMode::Settings => self.render_settings_tab(ui, &t),
             }
         });
@@ -89,6 +108,8 @@ impl GameFarmerApp {
         if self.show_phoenix_token_modal {
             self.render_phoenix_token_modal(ctx, &t);
         }
+
+        self.show_alert(ctx);
 
         // Чёткая 1px рамка по периметру безрамочного окна
         ctx.layer_painter(egui::LayerId::new(
@@ -132,7 +153,7 @@ impl GameFarmerApp {
                         };
                         ui.label(
                             RichText::new(format!("● {}", status_text.to_uppercase()))
-                                .size(10.0)
+                                .size(11.0)
                                 .strong()
                                 .color(theme::ACTIVE_GREEN_TEXT),
                         );
@@ -179,30 +200,6 @@ impl GameFarmerApp {
 
                         draw_v_sep(ui, 42.0);
 
-                        let is_settings = self.app_mode == AppMode::Settings;
-                        let gear_btn = egui::Button::new(
-                            RichText::new("⚙")
-                                .size(14.0)
-                                .color(if is_settings { Color32::WHITE } else { theme::TEXT_SECONDARY }),
-                        )
-                        .fill(if is_settings { theme::BG_SURFACE_HOVER } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::ZERO);
-
-                        let gear_resp = ui
-                            .add_sized(Vec2::new(42.0, 42.0), gear_btn)
-                            .on_hover_text(t.settings_title);
-                        if gear_resp.clicked() {
-                            if is_settings {
-                                self.app_mode = self.prev_mode;
-                            } else {
-                                self.prev_mode = self.app_mode;
-                                self.app_mode = AppMode::Settings;
-                            }
-                        }
-
-                        draw_v_sep(ui, 42.0);
-
                         let drag_w = ui.available_width().max(20.0);
                         let (_, drag_resp) =
                             ui.allocate_exact_size(Vec2::new(drag_w, 42.0), egui::Sense::click_and_drag());
@@ -236,36 +233,18 @@ impl GameFarmerApp {
                 );
 
                 ui.horizontal_centered(|ui| {
-                    let last_log = self.logs.last().map(|s| s.as_str()).unwrap_or("");
-                    let footer_status = format!("{} {}  {}", self.all_games.len(), t.footer_games_suffix, last_log);
-                    let max_left_w = (ui.available_width() - 185.0).max(100.0);
-
+                    let status = self.tray_status();
+                    let footer_status = format!("{} {}    ·    {}", self.all_games.len(), t.footer_games_suffix, status);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(max_left_w, 22.0),
+                        Vec2::new((ui.available_width() - 220.0).max(40.0), 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(footer_status)
-                                            .size(9.5)
-                                            .monospace()
-                                            .color(if self.show_logs_drawer { Color32::WHITE } else { theme::TEXT_MUTED }),
-                                    )
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(t.logs_tooltip);
-                            if resp.clicked() {
-                                self.show_logs_drawer = !self.show_logs_drawer;
-                            }
-                        },
+                        |ui| { ui.add(egui::Label::new(RichText::new(footer_status).size(11.5).color(theme::TEXT_SECONDARY)).truncate()); },
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let gh_btn = egui::Button::new(
                             RichText::new("GITHUB ↗")
-                                .size(9.5)
+                                .size(11.0)
                                 .monospace()
                                 .color(theme::TEXT_SECONDARY),
                         )
@@ -279,11 +258,14 @@ impl GameFarmerApp {
 
                         ui.label(
                             RichText::new(format!("V{}", self.updater.current_version))
-                                .size(9.5)
+                                .size(11.0)
                                 .monospace()
                                 .color(theme::TEXT_MUTED),
                         );
 
+                        if self.options.streamer {
+                            return;
+                        }
                         let logs_label = format!(
                             "{} ({})",
                             if self.show_logs_drawer { t.logs_hide } else { t.logs_show },
@@ -291,13 +273,13 @@ impl GameFarmerApp {
                         );
                         let logs_btn = egui::Button::new(
                             RichText::new(logs_label)
-                                .size(9.5)
+                                .size(11.0)
                                 .monospace()
                                 .color(theme::TEXT_SECONDARY),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE);
-                        if ui.add(logs_btn).clicked() {
+                        if ui.add(logs_btn).on_hover_text(t.logs_tooltip).clicked() {
                             self.show_logs_drawer = !self.show_logs_drawer;
                         }
                     });
@@ -326,7 +308,7 @@ impl GameFarmerApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t.logs_title)
-                            .size(10.0)
+                            .size(11.0)
                             .strong()
                             .monospace()
                             .color(theme::TEXT_SECONDARY),
@@ -356,11 +338,12 @@ impl GameFarmerApp {
 
     fn render_update_banner(&mut self, ui: &mut egui::Ui, t: &I18n) {
         match self.updater.status.clone() {
+            UpdateStatus::Available { .. } if !self.show_update_banner() => (),
             UpdateStatus::Available { version, changelog, download_url } => {
                 let banner = egui::Frame::none()
                     .fill(theme::BANNER_BLUE_BG)
                     .stroke(Stroke::new(1.0_f32, theme::BANNER_BLUE_BORDER))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
                 banner.show(ui, |ui| {
@@ -373,7 +356,7 @@ impl GameFarmerApp {
                         )
                         .fill(theme::ACCENT_BLUE)
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
-                        .rounding(Rounding::same(2.0));
+                        .rounding(Rounding::same(5.0));
 
                         if ui.add_sized(Vec2::new(96.0, 26.0), apply_btn).clicked() {
                             self.updater.start_download_and_install(download_url, version.clone());
@@ -403,7 +386,7 @@ impl GameFarmerApp {
                 let banner = egui::Frame::none()
                     .fill(theme::BANNER_BLUE_BG)
                     .stroke(Stroke::new(1.0_f32, theme::BANNER_BLUE_BORDER))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
                 banner.show(ui, |ui| {
@@ -438,7 +421,7 @@ impl GameFarmerApp {
                 let banner = egui::Frame::none()
                     .fill(theme::BANNER_BLUE_BG)
                     .stroke(Stroke::new(1.0_f32, theme::BANNER_BLUE_BORDER))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0));
                 banner.show(ui, |ui| {
                     ui.label(
@@ -457,7 +440,7 @@ impl GameFarmerApp {
         let active_frame = egui::Frame::none()
             .fill(theme::BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, theme::ACTIVE_GREEN_BORDER))
-            .rounding(Rounding::same(2.0))
+            .rounding(Rounding::same(5.0))
             .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
         active_frame.show(ui, |ui| {
@@ -614,60 +597,12 @@ impl GameFarmerApp {
     }
 
     fn render_mode_toolbar(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        let avail_w = ui.available_width();
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
-
-                // Переключатель режимов: [КАТАЛОГ] [АВТОФАРМ] ([КВЕСТЫ (N)])
-                let pending_quests = self.quests_list.iter().filter(|q| !q.completed).count();
-                let quests_label = if pending_quests > 0 {
-                    format!("{} ({})", t.tab_quests_upper, pending_quests)
-                } else {
-                    t.tab_quests_upper.to_string()
-                };
-                let mut tab_items: Vec<(AppMode, &str, f32)> = vec![
-                    (AppMode::SingleGame, t.tab_catalog_upper, 66.0),
-                    (AppMode::RandomBatch, t.tab_autofarm_upper, 70.0),
-                ];
-                if self.operating_mode.quests_tab_visible() {
-                    tab_items.push((
-                        AppMode::Quests,
-                        &quests_label,
-                        if pending_quests > 0 { 80.0 } else { 66.0 },
-                    ));
-                }
-                let tabs_total_w: f32 = tab_items.iter().map(|(_, _, w)| *w).sum::<f32>() + 10.0;
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
-                    for (mode, label, btn_w) in tab_items {
-                        let is_active = self.app_mode == mode;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(9.5)
-                                .strong()
-                                .color(if is_active { theme::WHITE_BTN_FG } else { theme::TEXT_PRIMARY }),
-                        )
-                        .fill(if is_active { theme::WHITE_BTN_BG } else { theme::BG_INPUT })
-                        .stroke(Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG))
-                        .rounding(Rounding::same(2.0));
-
-                        if ui.add_sized(Vec2::new(btn_w, 28.0), btn).clicked() {
-                            self.app_mode = mode;
-                            if mode == AppMode::Quests
-                                && self.operating_mode.allow_api()
-                                && self.quests_list.is_empty()
-                                && !self.quests_loading
-                            {
-                                self.start_quests_sync(ui.ctx().clone());
-                            }
-                        }
-                    }
-                });
 
                 // Кнопка обновления [↻]
                 let refresh_btn = theme::outline_button("↻", theme::TEXT_PRIMARY);
@@ -699,7 +634,7 @@ impl GameFarmerApp {
                     let fav_count = self.favorite_games.len();
                     let fav_text = format!("★ {}", fav_count);
                     let fav_btn = if self.filter_only_favorites {
-                        theme::white_primary_button(&fav_text)
+                        theme::primary_button(ui, &fav_text)
                     } else {
                         theme::outline_button(&fav_text, theme::TEXT_PRIMARY)
                     };
@@ -709,7 +644,6 @@ impl GameFarmerApp {
                         .clicked()
                     {
                         self.filter_only_favorites = !self.filter_only_favorites;
-                        self.last_search_query.clear();
                     }
 
                     let dur_label = if self.interval_minutes >= 60 && self.interval_minutes.is_multiple_of(60) {
@@ -718,7 +652,7 @@ impl GameFarmerApp {
                         format!("{} {}", self.interval_minutes, t.min_short)
                     };
                     egui::ComboBox::from_id_salt("artcraft_duration_combo")
-                        .selected_text(RichText::new(dur_label).size(10.0).color(theme::TEXT_PRIMARY))
+                        .selected_text(RichText::new(dur_label).size(11.0).color(theme::TEXT_PRIMARY))
                         .width(50.0)
                         .height(230.0)
                         .show_ui(ui, |ui| {
@@ -736,7 +670,7 @@ impl GameFarmerApp {
                             render_compact_slider(ui, &mut self.interval_minutes, 1..=120, &slider_suffix, 72.0);
                         });
 
-                    let rnd_btn = theme::white_primary_button(t.btn_random_upper);
+                    let rnd_btn = theme::primary_button(ui, t.btn_random_upper);
                     if ui
                         .add_sized(Vec2::new(76.0, 28.0), rnd_btn)
                         .on_hover_text(t.random_game_tooltip)
@@ -750,36 +684,38 @@ impl GameFarmerApp {
                     }
 
                     // Правая часть: Сортировка + Поиск + Вид
-                    let left_used = tabs_total_w + 5.0 + 26.0 + 5.0 + 64.0 + 5.0 + 42.0 + 5.0 + 58.0 + 5.0 + 76.0;
                     let combo_w = 104.0;
                     let view_w = 56.0;
-                    let right_fixed = combo_w + view_w + 40.0;
-                    let search_w = (avail_w - left_used - right_fixed - 8.0).clamp(96.0, 220.0);
-                    let spacer = (avail_w - left_used - (right_fixed + search_w)).max(0.0);
-                    if spacer > 4.0 {
+                    let gap = ui.spacing().item_spacing.x;
+                    if ui.available_size_before_wrap().x < combo_w + view_w + 120.0 + gap * 2.0 {
+                        ui.end_row();
+                    }
+                    let spacer = ui.available_size_before_wrap().x - combo_w - view_w - 220.0 - gap * 4.0;
+                    if spacer > 0.0 {
                         ui.add_space(spacer);
                     }
 
-                    let sort_label = match self.sort_mode {
+                    let sort_label = match self.options.sort_mode {
                         GameSortMode::NameAsc => t.sort_name_asc,
                         GameSortMode::NameDesc => t.sort_name_desc,
                         GameSortMode::FavoritesFirst => t.sort_fav_first,
                         GameSortMode::DetectableExeFirst => t.sort_exe_first,
                     };
                     egui::ComboBox::from_id_salt("artcraft_sort_combo")
-                        .selected_text(RichText::new(sort_label).size(10.0).color(theme::TEXT_PRIMARY))
+                        .selected_text(RichText::new(sort_label).size(11.0).color(theme::TEXT_PRIMARY))
                         .width(combo_w)
                         .height(220.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameAsc, t.sort_name_asc);
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::NameDesc, t.sort_name_desc);
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::FavoritesFirst, t.sort_fav_first);
-                            ui.selectable_value(&mut self.sort_mode, GameSortMode::DetectableExeFirst, t.sort_exe_first);
+                            ui.selectable_value(&mut self.options.sort_mode, GameSortMode::NameAsc, t.sort_name_asc);
+                            ui.selectable_value(&mut self.options.sort_mode, GameSortMode::NameDesc, t.sort_name_desc);
+                            ui.selectable_value(&mut self.options.sort_mode, GameSortMode::FavoritesFirst, t.sort_fav_first);
+                            ui.selectable_value(&mut self.options.sort_mode, GameSortMode::DetectableExeFirst, t.sort_exe_first);
                         });
 
+                    let search_w = (ui.available_size_before_wrap().x - view_w - gap - 4.0).clamp(60.0, 220.0);
                     let (search_rect, _) = ui.allocate_exact_size(Vec2::new(search_w, 28.0), egui::Sense::hover());
-                    ui.painter().rect_filled(search_rect, Rounding::same(2.0), theme::BG_INPUT);
-                    ui.painter().rect_stroke(search_rect, Rounding::same(2.0), Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG));
+                    ui.painter().rect_filled(search_rect, Rounding::same(5.0), ui.visuals().extreme_bg_color);
+                    ui.painter().rect_stroke(search_rect, Rounding::same(5.0), Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG));
                     let search_inner = search_rect.shrink2(Vec2::new(8.0, 4.0));
                     let clear_w = 18.0;
                     let has_query = !self.search_query.is_empty();
@@ -820,7 +756,7 @@ impl GameFarmerApp {
                         );
                         clear_ui.spacing_mut().button_padding = Vec2::ZERO;
                         let x_btn = egui::Button::new(
-                            RichText::new("✕").size(10.0).color(theme::TEXT_MUTED),
+                            RichText::new("✕").size(11.0).color(theme::TEXT_MUTED),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE);
@@ -831,11 +767,11 @@ impl GameFarmerApp {
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        if draw_view_toggle_btn(ui, true, self.view_mode == GameViewMode::Grid).clicked() {
-                            self.view_mode = GameViewMode::Grid;
+                        if draw_view_toggle_btn(ui, true, self.options.view_mode == GameViewMode::Grid).clicked() {
+                            self.options.view_mode = GameViewMode::Grid;
                         }
-                        if draw_view_toggle_btn(ui, false, self.view_mode == GameViewMode::List).clicked() {
-                            self.view_mode = GameViewMode::List;
+                        if draw_view_toggle_btn(ui, false, self.options.view_mode == GameViewMode::List).clicked() {
+                            self.options.view_mode = GameViewMode::List;
                         }
                     });
                 }
@@ -844,20 +780,10 @@ impl GameFarmerApp {
     }
 
     fn render_single_game_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        if self.parallax_theme.is_enabled() {
-            let backdrop_rect = ui.available_rect_before_wrap();
-            self.parallax_backdrop.render(
-                self.parallax_theme,
-                ui.ctx(),
-                ui.painter(),
-                backdrop_rect,
-                self.catalog_scroll_y,
-            );
-        }
 
         // Обновление кэша фильтра и сортировки (сетка начинается сразу под тулбаром, как в ArtCraft)
         let clean_query = self.search_query.trim().to_lowercase();
-        let sort_tag = match self.sort_mode {
+        let sort_tag = match self.options.sort_mode {
             GameSortMode::NameAsc => 0,
             GameSortMode::NameDesc => 1,
             GameSortMode::FavoritesFirst => 2,
@@ -872,8 +798,13 @@ impl GameFarmerApp {
         );
         let is_default_unfiltered = clean_query.is_empty()
             && !self.filter_only_favorites
-            && self.sort_mode == GameSortMode::NameAsc;
+            && self.options.sort_mode == GameSortMode::NameAsc;
 
+        let reset_scroll = filter_state_key != self.last_search_query && !self.last_search_query.is_empty();
+        let catalog_scroll = |id: &str| {
+            let scroll = egui::ScrollArea::vertical().id_salt(id);
+            if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll }
+        };
         if filter_state_key != self.last_search_query {
             self.last_search_query = filter_state_key;
             if is_default_unfiltered {
@@ -898,7 +829,7 @@ impl GameFarmerApp {
                     .map(|(i, _)| i)
                     .collect();
 
-                match self.sort_mode {
+                match self.options.sort_mode {
                     GameSortMode::NameAsc => {}
                     GameSortMode::NameDesc => indices.reverse(),
                     GameSortMode::FavoritesFirst => {
@@ -929,7 +860,7 @@ impl GameFarmerApp {
 
         if total_items == 0 {
             ui.add_space(24.0);
-            let empty_text = if self.filter_only_favorites {
+            let empty_text = if self.filter_only_favorites && self.favorite_games.is_empty() {
                 t.fav_empty_msg
             } else {
                 t.no_results
@@ -939,9 +870,17 @@ impl GameFarmerApp {
                     .size(12.5)
                     .color(theme::TEXT_SECONDARY),
             );
-        } else if self.view_mode == GameViewMode::Grid {
+            if (!clean_query.is_empty() || self.filter_only_favorites)
+                && ui.button(crate::preferences::tr(self.language, ["Сбросить фильтры", "Скинути фільтри", "Clear filters"])).clicked()
+            {
+                self.search_query.clear();
+                self.filter_only_favorites = false;
+            }
+        } else if self.options.view_mode == GameViewMode::Grid {
             let avail_w = ui.available_width();
-            let cols = if avail_w >= 760.0 {
+            let cols = if avail_w >= 1300.0 {
+                4
+            } else if avail_w >= 760.0 {
                 3
             } else if avail_w >= 480.0 {
                 2
@@ -949,12 +888,11 @@ impl GameFarmerApp {
                 1
             };
             let total_rows = total_items.div_ceil(cols);
-            let card_h = 196.0;
+            let card_h = 158.0;
 
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt("games_grid_scroll")
+                let scroll_out = catalog_scroll("games_grid_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, card_h, total_rows, |ui, row_range| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1021,8 +959,7 @@ impl GameFarmerApp {
             let row_h = 44.0;
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt("games_list_scroll")
+                let scroll_out = catalog_scroll("games_list_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, total_items, |ui, row_range| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1086,175 +1023,228 @@ impl GameFarmerApp {
         }
     }
 
-    fn render_random_batch_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        if self.parallax_theme.is_enabled() {
-            let backdrop_rect = ui.available_rect_before_wrap();
-            self.parallax_backdrop.render(
-                self.parallax_theme,
-                ui.ctx(),
-                ui.painter(),
-                backdrop_rect,
-                self.random_batch_scroll_y,
+    pub(crate) fn rotation_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        use crate::preferences::tr;
+        let l = self.language;
+        let active = self.session.kind() == Some(RunKind::Random);
+        let accent = self.options.accent_color();
+        let count = self.favorite_games.len();
+        let empty = self.random_only_favorites && count == 0;
+        ui.spacing_mut().item_spacing = Vec2::new(10., 8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(
+                RichText::new(t.random_title)
+                    .size(21.)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            let (state, color) = if active {
+                (
+                    tr(l, ["Ротация активна", "Ротація активна", "Running"]),
+                    accent,
+                )
+            } else {
+                (
+                    tr(l, ["Остановлено", "Зупинено", "Stopped"]),
+                    theme::TEXT_SECONDARY,
+                )
+            };
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.5, color);
+            ui.colored_label(color, state);
+        });
+        ui.label(
+            RichText::new(
+                t.random_desc
+                    .replace("{}", &self.interval_minutes.to_string()),
+            )
+            .size(12.)
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(9.);
+        ui.label(
+            RichText::new(t.fav_pool_upper)
+                .size(11.)
+                .strong()
+                .color(theme::TEXT_SECONDARY),
+        );
+        let w = ui.available_width();
+        let width = if w < 360. { w } else { (w - 10.) / 2. };
+        ui.horizontal_wrapped(|ui| {
+            for (fav, label) in [
+                (false, t.fav_mode_all.to_string()),
+                (true, format!("★  {}  ·  {}", t.fav_mode_only, count)),
+            ] {
+                let button = if self.random_only_favorites == fav {
+                    theme::primary_button(ui, &label)
+                } else {
+                    theme::outline_button(&label, theme::TEXT_SECONDARY)
+                };
+                if ui
+                    .add_enabled(
+                        !fav || count > 0,
+                        button.min_size(Vec2::new(width, 34.)).rounding(5.),
+                    )
+                    .on_disabled_hover_text(t.fav_empty_msg)
+                    .clicked()
+                {
+                    self.random_only_favorites = fav;
+                }
+            }
+        });
+        if empty {
+            ui.colored_label(theme::BADGE_AMBER_TEXT, t.fav_empty_msg);
+        }
+        ui.add_space(6.);
+        let mut section = |ui: &mut egui::Ui, interval: bool| {
+            egui::Frame::none()
+                .fill(ui.visuals().faint_bg_color)
+                .rounding(7.)
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(if interval {
+                            t.rotation_interval_upper
+                        } else {
+                            t.batch_size_upper
+                        })
+                        .strong()
+                        .size(10.5)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                    let sw = (ui.available_width() - 92.).max(45.);
+                    if interval {
+                        render_compact_slider(
+                            ui,
+                            &mut self.interval_minutes,
+                            1..=20,
+                            &format!(" {}", t.min_unit),
+                            sw,
+                        );
+                    } else {
+                        render_compact_slider(ui, &mut self.batch_size, 1..=16, "", sw);
+                    }
+                    let values: &[u32] = if interval {
+                        &[5, 10, 15, 20]
+                    } else {
+                        &[4, 6, 8, 12, 16]
+                    };
+                    let bw = ((ui.available_width() + 5.) / values.len() as f32 - 5.).floor();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.;
+                        for &v in values {
+                            let chosen = if interval {
+                                self.interval_minutes == v
+                            } else {
+                                self.batch_size == v as usize
+                            };
+                            let label = v.to_string();
+                            let button = if chosen {
+                                theme::primary_button(ui, &label)
+                            } else {
+                                theme::outline_button(&label, theme::TEXT_SECONDARY)
+                            };
+                            if ui
+                                .add_sized([bw, 28.], button.rounding(4.))
+                                .clicked()
+                            {
+                                if interval {
+                                    self.interval_minutes = v;
+                                } else {
+                                    self.batch_size = v as usize;
+                                }
+                            }
+                        }
+                    });
+                });
+        };
+        if w >= 530. {
+            ui.columns(2, |cols| {
+                section(&mut cols[0], true);
+                section(&mut cols[1], false);
+            });
+        } else {
+            section(ui, true);
+            section(ui, false);
+        }
+        if self.interval_minutes < 6 {
+            ui.colored_label(
+                theme::BADGE_AMBER_TEXT,
+                tr(
+                    l,
+                    [
+                        "Рекомендуемый интервал — 10–15 мин.",
+                        "Рекомендований інтервал — 10–15 хв.",
+                        "Recommended interval is 10–15 min.",
+                    ],
+                ),
             );
         }
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            let title = if active {
+                t.btn_change_random
+            } else {
+                t.btn_start_random
+            };
+            let width = if active && w > 340. { w - 130. } else { w };
+            if ui
+                .add_enabled(
+                    !empty,
+                    theme::primary_button(ui, title)
+                        .min_size(Vec2::new(width, 39.))
+                        .rounding(6.),
+                )
+                .clicked()
+            {
+                self.launch_random_batch();
+            }
+            if active
+                && ui
+                    .add_sized(
+                        [120., 39.],
+                        theme::gray_stop_button(t.btn_stop).rounding(6.),
+                    )
+                    .clicked()
+            {
+                self.stop_farming();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(
+                    t.farmed_count
+                        .replace("{}", &self.farmed_history_names.len().to_string()),
+                )
+                .color(accent)
+                .size(12.),
+            );
+            if !self.farmed_history_names.is_empty()
+                && ui.small_button(t.btn_reset_farmed).clicked()
+            {
+                self.farmed_history_names.clear();
+                self.add_log(t.log_history_reset);
+            }
+        });
+    }
+
+    fn render_random_batch_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
 
         let scroll_out = egui::ScrollArea::vertical()
             .id_salt("random_batch_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let panel_frame = egui::Frame::none()
-                    .fill(self.parallax_theme.quest_panel_fill())
+                ui.set_max_width(ui.available_width().min(648.0));
+                egui::Frame::none()
+                    .fill(self.options.panel_color())
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .rounding(Rounding::same(2.0))
-                    .inner_margin(egui::Margin::symmetric(18.0, 16.0));
-
-                panel_frame.show(ui, |ui| {
-                    ui.label(
-                        RichText::new(t.random_title.to_uppercase())
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(t.random_desc.replace("{}", &self.interval_minutes.to_string()))
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-
-                    draw_h_divider(ui);
-
-                    // 1. Пул игр
-                    ui.label(RichText::new(t.fav_pool_upper).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let pool_w = ((ui.available_width() - 8.0) / 2.0).clamp(140.0, 210.0);
-                        let all_selected = !self.random_only_favorites;
-                        let all_label = t.fav_mode_all.to_uppercase();
-                        let all_btn = if all_selected {
-                            theme::white_primary_button(&all_label)
-                        } else {
-                            theme::outline_button(&all_label, theme::TEXT_SECONDARY)
-                        };
-                        if ui.add_sized(Vec2::new(pool_w, 30.0), all_btn).clicked() {
-                            self.random_only_favorites = false;
-                        }
-
-                        let fav_count = self.favorite_games.len();
-                        let fav_label = format!("★ {} ({})", t.fav_mode_only.to_uppercase(), fav_count);
-                        let fav_btn = if self.random_only_favorites {
-                            theme::white_primary_button(&fav_label)
-                        } else {
-                            theme::outline_button(&fav_label, theme::TEXT_SECONDARY)
-                        };
-                        if ui.add_sized(Vec2::new(pool_w, 30.0), fav_btn).clicked() {
-                            if fav_count == 0 {
-                                self.add_log(t.fav_empty_msg);
-                            } else {
-                                self.random_only_favorites = true;
-                            }
-                        }
-                    });
-
-                    draw_h_divider(ui);
-
-                    // 2. Интервал ротации
-                    ui.label(RichText::new(t.rotation_interval_upper).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (lbl, val) in [("5M", 5), ("10M", 10), ("15M", 15), ("20M", 20)] {
-                            let is_sel = self.interval_minutes == val;
-                            let btn = if is_sel {
-                                theme::white_primary_button(lbl)
-                            } else {
-                                theme::outline_button(lbl, theme::TEXT_SECONDARY)
-                            };
-                            if ui.add_sized(Vec2::new(48.0, 26.0), btn).clicked() {
-                                self.interval_minutes = val;
-                            }
-                        }
-                        render_compact_slider(ui, &mut self.interval_minutes, 1..=20, &format!(" {}", t.min_unit), 64.0);
-                    });
-
-                    if self.interval_minutes < 6 {
-                        ui.add_space(6.0);
-                        let warn_msg = match self.language {
-                            Language::Ru => "Интервал Discord heartbeat: 5 мин. Рекомендуется 10–15 мин.",
-                            Language::Uk => "Інтервал Discord heartbeat: 5 хв. Рекомендується 10–15 хв.",
-                            Language::En => "Discord heartbeat interval is 5 min. Recommended: 10–15 min.",
-                        };
-                        theme::draw_badge(
-                            ui,
-                            warn_msg,
-                            theme::BADGE_AMBER_BG,
-                            theme::BADGE_AMBER_BORDER,
-                            theme::BADGE_AMBER_TEXT,
-                        );
-                    }
-
-                    draw_h_divider(ui);
-
-                    // 3. Количество игр
-                    ui.label(RichText::new(t.batch_size_upper).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (lbl, val) in [("4", 4), ("6", 6), ("8", 8), ("12", 12), ("16", 16)] {
-                            let is_sel = self.batch_size == val;
-                            let btn = if is_sel {
-                                theme::white_primary_button(lbl)
-                            } else {
-                                theme::outline_button(lbl, theme::TEXT_SECONDARY)
-                            };
-                            if ui.add_sized(Vec2::new(44.0, 26.0), btn).clicked() {
-                                self.batch_size = val;
-                            }
-                        }
-                        render_compact_slider(ui, &mut self.batch_size, 1..=16, "", 64.0);
-                    });
-
-                    draw_h_divider(ui);
-
-                    // 4. Кнопки запуска и прогресс
-                    ui.horizontal_wrapped(|ui| {
-                        let is_batch_active = self.session.kind() == Some(RunKind::Random);
-                        let start_title = if is_batch_active {
-                            t.btn_change_random.to_uppercase()
-                        } else {
-                            t.btn_start_random.to_uppercase()
-                        };
-                        let start_btn = theme::white_primary_button(&start_title);
-                        let start_w = ui.available_width().clamp(160.0, 250.0);
-                        if ui.add_sized(Vec2::new(start_w, 34.0), start_btn).clicked() {
-                            self.launch_random_batch();
-                        }
-
-                        if is_batch_active {
-                            let stop_label = t.btn_stop.to_uppercase();
-                            let stop_btn = theme::gray_stop_button(&stop_label);
-                            if ui.add_sized(Vec2::new(115.0, 34.0), stop_btn).clicked() {
-                                self.stop_farming();
-                            }
-                        }
-
-                        if !self.farmed_history_names.is_empty()
-                            && ui
-                            .add_sized(Vec2::new(82.0, 34.0), theme::outline_button(&t.btn_reset_farmed.to_uppercase(), theme::TEXT_SECONDARY))
-                            .clicked()
-                        {
-                            self.farmed_history_names.clear();
-                            self.add_log(t.log_history_reset);
-                        }
-
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(t.farmed_count.replace("{}", &self.farmed_history_names.len().to_string()))
-                                .size(11.5)
-                                .strong()
-                                .color(theme::ACTIVE_GREEN_TEXT),
-                        );
-                    });
+                    .rounding(10.0)
+                    .inner_margin(18.0)
+                    .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.rotation_controls(ui, t);
+                    self.rotation_progress(ui);
 
                     // 5. Активная сетка процессов
                     if self.session.kind() == Some(RunKind::Random) && !self.running_processes.is_empty() {
@@ -1316,16 +1306,6 @@ impl GameFarmerApp {
     }
 
     fn render_quests_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        if self.parallax_theme.is_enabled() {
-            let backdrop_rect = ui.available_rect_before_wrap();
-            self.parallax_backdrop.render(
-                self.parallax_theme,
-                ui.ctx(),
-                ui.painter(),
-                backdrop_rect,
-                self.quests_scroll_y,
-            );
-        }
 
         let mut quest_to_enroll: Option<String> = None;
         let mut quest_to_launch: Option<(crate::quest_api::DiscordQuestItem, bool)> = None;
@@ -1335,8 +1315,8 @@ impl GameFarmerApp {
         let mut dismiss_rewards_banner = false;
         let mut should_stop = false;
 
-        let panel_fill = self.parallax_theme.quest_panel_fill();
-        let card_fill = self.parallax_theme.quest_card_fill();
+        let panel_fill = self.options.panel_color();
+        let card_fill = self.options.nested_color(self.parallax_theme.quest_card_fill());
 
         let scroll_out = egui::ScrollArea::vertical()
             .id_salt("quests_tab_scroll")
@@ -1345,7 +1325,7 @@ impl GameFarmerApp {
                 let panel_frame = egui::Frame::none()
                     .fill(panel_fill)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(18.0, 16.0));
 
                 panel_frame.show(ui, |ui| {
@@ -1404,7 +1384,7 @@ impl GameFarmerApp {
                                     theme::BADGE_AMBER_BORDER
                                 },
                             ))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(14.0, 12.0));
                         banner_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1482,7 +1462,7 @@ impl GameFarmerApp {
                                 if ui
                                     .add_sized(
                                         Vec2::new(220.0, 30.0),
-                                        theme::white_primary_button(t.quests_open_discord_btn),
+                                        theme::primary_button(ui, t.quests_open_discord_btn),
                                     )
                                     .clicked()
                                 {
@@ -1514,7 +1494,7 @@ impl GameFarmerApp {
                         let step_frame = egui::Frame::none()
                             .fill(card_fill)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(14.0, 12.0));
                         step_frame.show(ui, |ui| {
                             ui.label(
@@ -1536,7 +1516,7 @@ impl GameFarmerApp {
                             if ui
                                 .add_sized(
                                     Vec2::new(220.0, 32.0),
-                                    theme::white_primary_button(t.quests_open_discord_btn),
+                                    theme::primary_button(ui, t.quests_open_discord_btn),
                                 )
                                 .clicked()
                             {
@@ -1579,11 +1559,12 @@ impl GameFarmerApp {
                             if ui
                                 .add_sized(
                                     Vec2::new(240.0, 30.0),
-                                    theme::white_primary_button(t.phoenix_modal_title),
+                                    theme::primary_button(ui, t.phoenix_modal_title),
                                 )
                                 .clicked()
                             {
                                 self.token_status = None;
+                                self.mask_private();
                                 self.show_phoenix_token_modal = true;
                             }
                         } else {
@@ -1616,7 +1597,7 @@ impl GameFarmerApp {
                                 let selected = self.quests_filter == filter;
                                 let btn = egui::Button::new(
                                     RichText::new(label)
-                                        .size(9.5)
+                                        .size(11.0)
                                         .strong()
                                         .color(if selected {
                                             theme::WHITE_BTN_FG
@@ -1625,12 +1606,12 @@ impl GameFarmerApp {
                                         }),
                                 )
                                 .fill(if selected {
-                                    theme::WHITE_BTN_BG
+                                    ui.visuals().hyperlink_color
                                 } else {
                                     theme::BG_INPUT
                                 })
                                 .stroke(Stroke::new(theme::BTN_STROKE_W, theme::BORDER_STRONG))
-                                .rounding(Rounding::same(2.0));
+                                .rounding(Rounding::same(5.0));
                                 if ui.add_sized(Vec2::new(76.0, 26.0), btn).clicked() {
                                     self.quests_filter = filter;
                                 }
@@ -1651,7 +1632,7 @@ impl GameFarmerApp {
                                     }
                                 } else if has_pending_quests
                                     && ui
-                                        .add(theme::white_primary_button(t.quest_btn_all_quests))
+                                        .add(theme::primary_button(ui, t.quest_btn_all_quests))
                                         .clicked()
                                 {
                                     launch_all_quests = true;
@@ -1708,7 +1689,7 @@ impl GameFarmerApp {
                                         theme::BORDER_SUBTLE
                                     },
                                 ))
-                                .rounding(Rounding::same(2.0))
+                                .rounding(Rounding::same(5.0))
                                 .inner_margin(egui::Margin::symmetric(12.0, 10.0));
 
                             card_frame.show(ui, |ui| {
@@ -1902,7 +1883,7 @@ impl GameFarmerApp {
                                             let btn = ui
                                                 .add_sized(
                                                     Vec2::new(action_w, 28.0),
-                                                    theme::white_primary_button(
+                                                    theme::primary_button(ui,
                                                         t.quest_btn_open_discord,
                                                     ),
                                                 )
@@ -1927,7 +1908,7 @@ impl GameFarmerApp {
                                             if ui
                                                 .add_sized(
                                                     Vec2::new(86.0, 28.0),
-                                                    theme::white_primary_button(t.quest_btn_play),
+                                                    theme::primary_button(ui, t.quest_btn_play),
                                                 )
                                                 .clicked()
                                             {
@@ -1936,7 +1917,7 @@ impl GameFarmerApp {
                                             if ui
                                                 .add_sized(
                                                     Vec2::new(86.0, 28.0),
-                                                    theme::white_primary_button(t.quest_btn_video),
+                                                    theme::primary_button(ui, t.quest_btn_video),
                                                 )
                                                 .clicked()
                                             {
@@ -1966,7 +1947,7 @@ impl GameFarmerApp {
                                             if ui
                                                 .add_sized(
                                                     Vec2::new(action_w, 28.0),
-                                                    theme::white_primary_button(t.quest_btn_video),
+                                                    theme::primary_button(ui, t.quest_btn_video),
                                                 )
                                                 .clicked()
                                             {
@@ -1977,7 +1958,7 @@ impl GameFarmerApp {
                                             if ui
                                                 .add_sized(
                                                     Vec2::new(play_w, 28.0),
-                                                    theme::white_primary_button(t.quest_btn_play),
+                                                    theme::primary_button(ui, t.quest_btn_play),
                                                 )
                                                 .clicked()
                                             {
@@ -2048,213 +2029,432 @@ impl GameFarmerApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, t: &I18n) {
-        if self.parallax_theme.is_enabled() {
-            let backdrop_rect = ui.available_rect_before_wrap();
-            self.parallax_backdrop.render(
-                self.parallax_theme,
-                ui.ctx(),
-                ui.painter(),
-                backdrop_rect,
-                self.settings_scroll_y,
+
+        self.settings_panel(ui, t);
+    }
+
+    pub(crate) fn general_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        // 1. Язык
+        ui.label(
+            RichText::new(t.settings_lang.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(self.options.secondary_text()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (lang, label) in [
+                (Language::Ru, "RU · РУССКИЙ"),
+                (Language::Uk, "UA · УКРАЇНСЬКА"),
+                (Language::En, "EN · ENGLISH"),
+            ] {
+                let is_cur = self.language == lang;
+                let btn = if is_cur {
+                    theme::primary_button(ui, label)
+                } else {
+                    theme::outline_button(label, self.options.secondary_text())
+                };
+                if ui.add_sized(Vec2::new(132.0, 28.0), btn).clicked() {
+                    self.language = lang;
+                    if let Some(ref tray) = self.tray_manager {
+                        tray.set_language(lang);
+                    }
+                }
+            }
+        });
+
+        draw_h_divider(ui);
+        // 3. Безопасность и поведение
+        ui.label(
+            RichText::new(t.settings_security.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(self.options.secondary_text()),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.exclude_running_pc_games,
+            RichText::new(t.protect_pc)
+                .size(11.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.minimize_to_tray,
+            RichText::new(t.minimize_to_tray)
+                .size(11.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        let mut autostart_checked = self.windows_autostart;
+        if ui
+            .checkbox(
+                &mut autostart_checked,
+                RichText::new(t.autostart_windows)
+                    .size(11.5)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .changed()
+        {
+            match crate::set_windows_autostart_enabled(autostart_checked) {
+                Ok(()) => {
+                    self.windows_autostart = autostart_checked;
+                    self.add_log(if autostart_checked {
+                        t.log_autostart_on
+                    } else {
+                        t.log_autostart_off
+                    });
+                }
+                Err(e) => {
+                    self.windows_autostart = crate::is_windows_autostart_enabled();
+                    self.add_log(&t.log_autostart_err.replace("{1}", &e));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn appearance_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        // 2. Масштаб интерфейса
+        ui.label(
+            RichText::new(t.settings_scale.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(self.options.secondary_text()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (scale, label) in [
+                (UiScale::Normal, t.scale_100),
+                (UiScale::Medium, t.scale_115),
+                (UiScale::Large, t.scale_130),
+                (UiScale::Huge, t.scale_145),
+            ] {
+                let is_cur = self.ui_scale == scale;
+                let btn = if is_cur {
+                    theme::primary_button(ui, label)
+                } else {
+                    theme::outline_button(label, self.options.secondary_text())
+                };
+                if ui.add_sized(Vec2::new(126.0, 28.0), btn).clicked() {
+                    self.ui_scale = scale;
+                }
+            }
+        });
+
+        draw_h_divider(ui);
+        ui.label(
+            RichText::new(t.settings_parallax_title.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(self.options.secondary_text()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (ptheme, label, w) in [
+                (crate::parallax::ParallaxTheme::Off, t.parallax_off, 80.0),
+                (
+                    crate::parallax::ParallaxTheme::ObsidianPhoenix,
+                    t.parallax_obsidian,
+                    152.0,
+                ),
+                (
+                    crate::parallax::ParallaxTheme::ZzzPhoenix,
+                    t.parallax_zzz_phoenix,
+                    200.0,
+                ),
+                (
+                    crate::parallax::ParallaxTheme::Tsaritsa,
+                    t.parallax_tsaritsa,
+                    152.0,
+                ),
+                (
+                    crate::parallax::ParallaxTheme::EndfieldKay,
+                    t.parallax_endfield_kay,
+                    146.0,
+                ),
+            ] {
+                let is_cur = self.parallax_theme == ptheme;
+                let btn = if is_cur {
+                    theme::primary_button(ui, label)
+                } else {
+                    theme::outline_button(label, self.options.secondary_text())
+                };
+                if ui.add_sized(Vec2::new(w, 28.0), btn).clicked() {
+                    self.parallax_theme = ptheme;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn privacy_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        // 4. Режим работы и памятка
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t.settings_mode_title)
+                    .size(11.0)
+                    .strong()
+                    .color(self.options.secondary_text()),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized(
+                        Vec2::new(220.0, 26.0),
+                        theme::outline_button(t.settings_reopen_onboarding, theme::TEXT_PRIMARY),
+                    )
+                    .clicked()
+                {
+                    self.show_onboarding_modal = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        for (mode, title, desc) in [
+            (
+                OperatingMode::ClassicElectron,
+                t.mode_classic_title,
+                t.mode_classic_desc,
+            ),
+            (
+                OperatingMode::PhoenixNoQuests,
+                t.mode_phoenix_safe_title,
+                t.mode_phoenix_safe_desc,
+            ),
+            (
+                OperatingMode::PhoenixAdvanced,
+                t.mode_phoenix_adv_title,
+                t.mode_phoenix_adv_desc,
+            ),
+        ] {
+            let card_id = ui.make_persistent_id(("settings_mode_card", mode as u8));
+            if render_mode_card(
+                ui,
+                card_id,
+                self.operating_mode == mode,
+                title,
+                desc,
+                self.parallax_theme,
+            ) {
+                if mode == OperatingMode::PhoenixAdvanced {
+                    self.token_status = None;
+                    self.phoenix_verified_ready = false;
+                    self.mask_private();
+                    self.show_phoenix_token_modal = true;
+                } else {
+                    self.set_operating_mode(mode, ui.ctx());
+                }
+            }
+            ui.add_space(5.0);
         }
 
-        let scroll_out = egui::ScrollArea::vertical()
-            .id_salt("settings_tab_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let panel_frame = egui::Frame::none()
-                    .fill(self.parallax_theme.quest_panel_fill())
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .rounding(Rounding::same(2.0))
-                    .inner_margin(egui::Margin::symmetric(18.0, 16.0));
-
-                panel_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.settings_title.to_uppercase())
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(theme::outline_button(t.btn_back_upper, theme::TEXT_PRIMARY)).clicked() {
-                                self.app_mode = self.prev_mode;
-                            }
-                        });
-                    });
-
-                    draw_h_divider(ui);
-
-                    // 1. Язык
-                    ui.label(RichText::new(t.settings_lang.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (lang, label) in [
-                            (Language::Ru, "RU · РУССКИЙ"),
-                            (Language::Uk, "UA · УКРАЇНСЬКА"),
-                            (Language::En, "EN · ENGLISH"),
-                        ] {
-                            let is_cur = self.language == lang;
-                            let btn = if is_cur {
-                                theme::white_primary_button(label)
-                            } else {
-                                theme::outline_button(label, theme::TEXT_SECONDARY)
-                            };
-                            if ui.add_sized(Vec2::new(132.0, 28.0), btn).clicked() {
-                                self.language = lang;
-                                if let Some(ref tray) = self.tray_manager {
-                                    tray.set_language(lang);
-                                }
-                            }
-                        }
-                    });
-
-                    draw_h_divider(ui);
-
-                    // 2. Масштаб интерфейса
-                    ui.label(RichText::new(t.settings_scale.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (scale, label) in [
-                            (UiScale::Normal, t.scale_100),
-                            (UiScale::Medium, t.scale_115),
-                            (UiScale::Large, t.scale_130),
-                            (UiScale::Huge, t.scale_145),
-                        ] {
-                            let is_cur = self.ui_scale == scale;
-                            let btn = if is_cur {
-                                theme::white_primary_button(label)
-                            } else {
-                                theme::outline_button(label, theme::TEXT_SECONDARY)
-                            };
-                            if ui.add_sized(Vec2::new(126.0, 28.0), btn).clicked() {
-                                self.ui_scale = scale;
-                            }
-                        }
-                    });
-
-                    draw_h_divider(ui);
-
-                    self.icon_cache.settings_ui(ui, self.language);
-                    draw_h_divider(ui);
-
-                    // 3. Безопасность и поведение
-                    ui.label(RichText::new(t.settings_security.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.exclude_running_pc_games,
-                        RichText::new(t.protect_pc).size(11.5).color(theme::TEXT_PRIMARY),
+        draw_h_divider(ui);
+        // 5. Токен Discord (скрыт в безопасном режиме без вкладки «Квесты»)
+        if self.operating_mode.allow_api() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(t.settings_token_title)
+                        .size(11.0)
+                        .strong()
+                        .color(self.options.secondary_text()),
+                );
+                ui.add_space(6.0);
+                if self.discord_token.is_some() {
+                    theme::draw_badge(
+                        ui,
+                        self.token_badge(t),
+                        theme::BG_INPUT,
+                        theme::ACTIVE_GREEN_BORDER,
+                        theme::ACTIVE_GREEN_TEXT,
                     );
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.minimize_to_tray,
-                        RichText::new(t.minimize_to_tray).size(11.5).color(theme::TEXT_PRIMARY),
+                } else {
+                    theme::draw_badge(
+                        ui,
+                        t.token_missing_badge,
+                        theme::BG_INPUT,
+                        theme::BORDER_STRONG,
+                        theme::TEXT_MUTED,
                     );
-                    ui.add_space(4.0);
-                    let mut autostart_checked = self.windows_autostart;
-                    if ui
-                        .checkbox(
-                            &mut autostart_checked,
-                            RichText::new(t.autostart_windows).size(11.5).color(theme::TEXT_PRIMARY),
+                }
+            });
+            ui.add_space(6.0);
+            let token_busy = self.token_action_rx.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+                if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width().min(340.0), 28.0),
+                        egui::TextEdit::singleline(&mut self.token_input)
+                            .password(!self.token_revealed || self.show_phoenix_token_modal)
+                            .font(egui::TextStyle::Monospace)
+                            .vertical_align(egui::Align::Center)
+                            .hint_text(t.token_input_hint),
+                    )
+                    .changed()
+                {
+                    self.token_input.retain(|c| c != '"' && c != '\'');
+                }
+
+                self.reveal_control(ui, t);
+
+                let apply_lbl = if token_busy {
+                    t.token_checking_btn
+                } else {
+                    t.token_apply_btn
+                };
+                if ui
+                    .add_enabled(
+                        !token_busy,
+                        theme::primary_button(ui, apply_lbl).min_size(Vec2::new(120.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    let trimmed = quest_api::normalize_token_input(&self.token_input);
+                    if trimmed.is_empty() {
+                        self.clear_token_state();
+                        self.token_status = Some((true, t.token_cleared_msg.to_string()));
+                        self.add_log(t.token_cleared_msg);
+                    } else {
+                        self.token_status = None;
+                        self.token_action_rx =
+                            Some(quest_api::spawn_verify_token(trimmed, ui.ctx().clone()));
+                    }
+                }
+
+                if quest_api::ENABLE_ELECTRON_TOKEN_EXTRACT
+                    && self.operating_mode.allow_local_token_extract()
+                    && ui
+                        .add_enabled(
+                            !token_busy,
+                            theme::outline_button(t.token_autodetect_btn, theme::TEXT_PRIMARY)
+                                .min_size(Vec2::new(145.0, 28.0)),
                         )
-                        .changed()
-                    {
-                        match crate::set_windows_autostart_enabled(autostart_checked) {
-                            Ok(()) => {
-                                self.windows_autostart = autostart_checked;
-                                self.add_log(if autostart_checked {
-                                    t.log_autostart_on
-                                } else {
-                                    t.log_autostart_off
-                                });
+                        .clicked()
+                {
+                    self.token_status = None;
+                    self.token_action_rx =
+                        Some(quest_api::spawn_auto_detect_token(ui.ctx().clone()));
+                }
+            });
+            if token_busy {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t.token_checking_status)
+                        .size(11.0)
+                        .color(theme::BADGE_AMBER_TEXT),
+                );
+            } else if let Some((ok, status_msg)) = &self.token_status {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(self.redact(status_msg))
+                        .size(11.0)
+                        .color(if *ok {
+                            theme::ACTIVE_GREEN_TEXT
+                        } else {
+                            theme::STOP_RED_BORDER
+                        }),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(t.token_storage_hint)
+                    .size(10.5)
+                    .color(self.options.secondary_text()),
+            );
+
+            draw_h_divider(ui);
+        }
+    }
+
+    pub(crate) fn client_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        // 6. Анти-пауза видео Discord и статус клиента (скрывается при активном Phoenix)
+        let anti_pause_supported = self.discord_client_status.anti_pause_supported();
+        let phoenix_running = self.discord_client_status.running_kind
+            == Some(anti_pause::DiscordClientRuntime::Phoenix)
+            || (self.discord_client_status.has_phoenix && !self.discord_client_status.has_electron);
+
+        if !(phoenix_running && !anti_pause_supported) {
+            let client_label = self
+                .discord_client_status
+                .format_summary(t.discord_client_not_found);
+
+            ui.label(
+                RichText::new(t.antipause_title)
+                    .size(11.0)
+                    .strong()
+                    .color(self.options.secondary_text()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("{} {}", t.discord_client_label, client_label))
+                    .size(11.0)
+                    .color(self.options.secondary_text()),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if !anti_pause_supported {
+                    let disabled_btn = theme::gray_stop_button(t.antipause_enable);
+                    ui.add_enabled(false, disabled_btn.min_size(Vec2::new(220.0, 28.0)));
+                } else if self.anti_pause_active {
+                    let off_btn = theme::gray_stop_button(t.antipause_disable);
+                    if ui.add_sized(Vec2::new(220.0, 28.0), off_btn).clicked() {
+                        match anti_pause::uninstall_anti_pause() {
+                            Ok(_) => {
+                                self.anti_pause_active = false;
+                                self.add_log(t.log_antipause_off);
                             }
-                            Err(e) => {
-                                self.windows_autostart = crate::is_windows_autostart_enabled();
-                                self.add_log(&t.log_autostart_err.replace("{1}", &e));
-                            }
+                            Err(e) => self.add_log(&format!("Ошибка отключения анти-паузы: {}", e)),
                         }
                     }
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(t.settings_parallax_title.to_uppercase())
-                            .size(10.0)
-                            .strong()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (ptheme, label, w) in [
-                            (crate::parallax::ParallaxTheme::Off, t.parallax_off, 80.0),
-                            (crate::parallax::ParallaxTheme::ObsidianPhoenix, t.parallax_obsidian, 152.0),
-                            (crate::parallax::ParallaxTheme::ZzzPhoenix, t.parallax_zzz_phoenix, 200.0),
-                            (crate::parallax::ParallaxTheme::Tsaritsa, t.parallax_tsaritsa, 152.0),
-                            (crate::parallax::ParallaxTheme::EndfieldKay, t.parallax_endfield_kay, 146.0),
-                        ] {
-                            let is_cur = self.parallax_theme == ptheme;
-                            let btn = if is_cur {
-                                theme::white_primary_button(label)
-                            } else {
-                                theme::outline_button(label, theme::TEXT_SECONDARY)
-                            };
-                            if ui.add_sized(Vec2::new(w, 28.0), btn).clicked() {
-                                self.parallax_theme = ptheme;
-                            }
+                } else if ui
+                    .add_sized(
+                        Vec2::new(220.0, 28.0),
+                        theme::primary_button(ui, t.antipause_enable),
+                    )
+                    .clicked()
+                {
+                    match anti_pause::install_anti_pause() {
+                        Ok(_) => {
+                            self.anti_pause_active = true;
+                            self.add_log(t.log_antipause_on);
                         }
-                    });
-
-                    draw_h_divider(ui);
-
-                    // 4. Режим работы и памятка
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(t.settings_mode_title).size(10.0).strong().color(theme::TEXT_MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_sized(
-                                    Vec2::new(220.0, 26.0),
-                                    theme::outline_button(t.settings_reopen_onboarding, theme::TEXT_PRIMARY),
-                                )
-                                .clicked()
-                            {
-                                self.show_onboarding_modal = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    for (mode, title, desc) in [
-                        (OperatingMode::ClassicElectron, t.mode_classic_title, t.mode_classic_desc),
-                        (OperatingMode::PhoenixNoQuests, t.mode_phoenix_safe_title, t.mode_phoenix_safe_desc),
-                        (OperatingMode::PhoenixAdvanced, t.mode_phoenix_adv_title, t.mode_phoenix_adv_desc),
-                    ] {
-                        let card_id = ui.make_persistent_id(("settings_mode_card", mode as u8));
-                        if render_mode_card(ui, card_id, self.operating_mode == mode, title, desc, self.parallax_theme) {
-                            if mode == OperatingMode::PhoenixAdvanced {
-                                self.token_status = None;
-                                self.phoenix_verified_ready = false;
-                                self.show_phoenix_token_modal = true;
-                            } else {
-                                self.set_operating_mode(mode, ui.ctx());
-                            }
-                        }
-                        ui.add_space(5.0);
+                        Err(e) => self.add_log(&format!("Ошибка включения анти-паузы: {}", e)),
                     }
+                }
 
-                    draw_h_divider(ui);
+                if ui
+                    .add_sized(
+                        Vec2::new(175.0, 28.0),
+                        theme::outline_button(t.antipause_restart_discord, theme::TEXT_PRIMARY),
+                    )
+                    .on_hover_text(t.antipause_restart_tooltip)
+                    .clicked()
+                {
+                    match anti_pause::restart_discord() {
+                        Ok(_) => {
+                            self.add_log(t.log_discord_restarted);
+                            self.discord_client_status = anti_pause::detect_discord_client_status();
+                            self.ipc_status = self.discord_ipc.status();
+                            self.last_discord_status_refresh = std::time::Instant::now();
+                        }
+                        Err(e) => self.add_log(&format!("{} {}", t.error_prefix, e)),
+                    }
+                }
 
-                    // 5. Токен Discord (скрыт в безопасном режиме без вкладки «Квесты»)
-                    if self.operating_mode.allow_api() {
-                        ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.settings_token_title)
-                                .size(10.0)
-                                .strong()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-                        if self.discord_token.is_some() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(130.0, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if !anti_pause_supported {
                             theme::draw_badge(
                                 ui,
-                                t.token_saved_badge,
+                                t.badge_electron_only_upper,
+                                theme::BADGE_AMBER_BG,
+                                theme::BADGE_AMBER_BORDER,
+                                theme::BADGE_AMBER_TEXT,
+                            );
+                        } else if self.anti_pause_active {
+                            theme::draw_badge(
+                                ui,
+                                t.badge_active_upper,
                                 theme::BG_INPUT,
                                 theme::ACTIVE_GREEN_BORDER,
                                 theme::ACTIVE_GREEN_TEXT,
@@ -2262,234 +2462,81 @@ impl GameFarmerApp {
                         } else {
                             theme::draw_badge(
                                 ui,
-                                t.token_missing_badge,
+                                t.badge_disabled_upper,
                                 theme::BG_INPUT,
                                 theme::BORDER_STRONG,
                                 theme::TEXT_MUTED,
                             );
                         }
-                    });
-                    ui.add_space(6.0);
-                    let token_busy = self.token_action_rx.is_some();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
-                        if ui
-                            .add_sized(
-                                Vec2::new(340.0, 28.0),
-                                egui::TextEdit::singleline(&mut self.token_input)
-                                    .password(!self.token_revealed)
-                                    .font(egui::TextStyle::Monospace)
-                                    .vertical_align(egui::Align::Center)
-                                    .hint_text(t.token_input_hint),
-                            )
-                            .changed()
-                        {
-                            self.token_input.retain(|c| c != '"' && c != '\'');
-                        }
-
-                        let toggle_lbl = if self.token_revealed {
-                            t.token_hide_btn
-                        } else {
-                            t.token_show_btn
-                        };
-                        if ui
-                            .add(
-                                theme::outline_button(toggle_lbl, theme::TEXT_PRIMARY)
-                                    .min_size(Vec2::new(115.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            self.token_revealed = !self.token_revealed;
-                        }
-
-                        let apply_lbl = if token_busy {
-                            t.token_checking_btn
-                        } else {
-                            t.token_apply_btn
-                        };
-                        if ui
-                            .add_enabled(
-                                !token_busy,
-                                theme::white_primary_button(apply_lbl).min_size(Vec2::new(120.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            let trimmed = quest_api::normalize_token_input(&self.token_input);
-                            if trimmed.is_empty() {
-                                self.clear_token_state();
-                                self.token_status = Some((true, t.token_cleared_msg.to_string()));
-                                self.add_log(t.token_cleared_msg);
-                            } else {
-                                self.token_status = None;
-                                self.token_action_rx = Some(quest_api::spawn_verify_token(
-                                    trimmed,
-                                    ui.ctx().clone(),
-                                ));
-                            }
-                        }
-
-                        if quest_api::ENABLE_ELECTRON_TOKEN_EXTRACT
-                            && self.operating_mode.allow_local_token_extract()
-                            && ui
-                                .add_enabled(
-                                    !token_busy,
-                                    theme::outline_button(t.token_autodetect_btn, theme::TEXT_PRIMARY)
-                                        .min_size(Vec2::new(145.0, 28.0)),
-                                )
-                                .clicked()
-                        {
-                            self.token_status = None;
-                            self.token_action_rx =
-                                Some(quest_api::spawn_auto_detect_token(ui.ctx().clone()));
-                        }
-                    });
-                    if token_busy {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t.token_checking_status)
-                                .size(11.0)
-                                .color(theme::BADGE_AMBER_TEXT),
-                        );
-                    } else if let Some((ok, status_msg)) = &self.token_status {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(status_msg)
-                                .size(11.0)
-                                .color(if *ok {
-                                    theme::ACTIVE_GREEN_TEXT
-                                } else {
-                                    theme::STOP_RED_BORDER
-                                }),
-                        );
-                    }
-                    ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t.token_storage_hint)
-                                .size(10.5)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-
-                        draw_h_divider(ui);
-                    }
-
-                    // 6. Анти-пауза видео Discord и статус клиента (скрывается при активном Phoenix)
-                    let anti_pause_supported = self.discord_client_status.anti_pause_supported();
-                    let phoenix_running = self.discord_client_status.running_kind
-                        == Some(anti_pause::DiscordClientRuntime::Phoenix)
-                        || (self.discord_client_status.has_phoenix && !self.discord_client_status.has_electron);
-
-                    if !(phoenix_running && !anti_pause_supported) {
-                        let client_label = self
-                            .discord_client_status
-                            .format_summary(t.discord_client_not_found);
-
-                        ui.label(RichText::new(t.antipause_title).size(10.0).strong().color(theme::TEXT_MUTED));
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("{} {}", t.discord_client_label, client_label))
-                                .size(11.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if !anti_pause_supported {
-                                let disabled_btn = theme::gray_stop_button(t.antipause_enable);
-                                ui.add_enabled(false, disabled_btn.min_size(Vec2::new(220.0, 28.0)));
-                            } else if self.anti_pause_active {
-                                let off_btn = theme::gray_stop_button(t.antipause_disable);
-                                if ui.add_sized(Vec2::new(220.0, 28.0), off_btn).clicked() {
-                                    match anti_pause::uninstall_anti_pause() {
-                                        Ok(_) => {
-                                            self.anti_pause_active = false;
-                                            self.add_log(t.log_antipause_off);
-                                        }
-                                        Err(e) => self.add_log(&format!("Ошибка отключения анти-паузы: {}", e)),
-                                    }
-                                }
-                            } else if ui
-                                .add_sized(Vec2::new(220.0, 28.0), theme::white_primary_button(t.antipause_enable))
-                                .clicked()
-                            {
-                                match anti_pause::install_anti_pause() {
-                                    Ok(_) => {
-                                        self.anti_pause_active = true;
-                                        self.add_log(t.log_antipause_on);
-                                    }
-                                    Err(e) => self.add_log(&format!("Ошибка включения анти-паузы: {}", e)),
-                                }
-                            }
-
-                            if ui
-                                .add_sized(Vec2::new(175.0, 28.0), theme::outline_button(t.antipause_restart_discord, theme::TEXT_PRIMARY))
-                                .on_hover_text(t.antipause_restart_tooltip)
-                                .clicked()
-                            {
-                                match anti_pause::restart_discord() {
-                                    Ok(_) => {
-                                        self.add_log(t.log_discord_restarted);
-                                        self.discord_client_status = anti_pause::detect_discord_client_status();
-                                        self.ipc_status = self.discord_ipc.status();
-                                        self.last_discord_status_refresh = std::time::Instant::now();
-                                    }
-                                    Err(e) => self.add_log(&format!("{} {}", t.error_prefix, e)),
-                                }
-                            }
-
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(130.0, 28.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    if !anti_pause_supported {
-                                        theme::draw_badge(ui, t.badge_electron_only_upper, theme::BADGE_AMBER_BG, theme::BADGE_AMBER_BORDER, theme::BADGE_AMBER_TEXT);
-                                    } else if self.anti_pause_active {
-                                        theme::draw_badge(ui, t.badge_active_upper, theme::BG_INPUT, theme::ACTIVE_GREEN_BORDER, theme::ACTIVE_GREEN_TEXT);
-                                    } else {
-                                        theme::draw_badge(ui, t.badge_disabled_upper, theme::BG_INPUT, theme::BORDER_STRONG, theme::TEXT_MUTED);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(t.antipause_desc)
-                                .size(10.5)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-
-                        draw_h_divider(ui);
-                    }
-
-                    // 5. Обновления
-                    ui.label(RichText::new(t.settings_updates.to_uppercase()).size(10.0).strong().color(theme::TEXT_MUTED));
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_sized(Vec2::new(165.0, 28.0), theme::outline_button(&t.btn_check_updates.to_uppercase(), theme::TEXT_PRIMARY))
-                            .clicked()
-                        {
-                            self.updater.check_github_update();
-                            self.add_log(t.log_update_checking);
-                        }
-
-                        match &self.updater.status {
-                            UpdateStatus::Checking => {
-                                ui.label(RichText::new(t.checking_github).size(11.0).color(theme::BADGE_AMBER_TEXT));
-                            }
-                            UpdateStatus::UpToDate => {
-                                ui.label(RichText::new(t.status_up_to_date).size(11.0).strong().color(theme::ACTIVE_GREEN_TEXT));
-                            }
-                            UpdateStatus::Available { version, .. } => {
-                                ui.label(RichText::new(t.available_short.replace("{}", version)).size(11.0).strong().color(Color32::from_rgb(90, 195, 255)));
-                            }
-                            UpdateStatus::Error(err) => {
-                                ui.label(RichText::new(format!("{} {}", t.error_prefix, err)).size(11.0).color(theme::STOP_RED_BORDER));
-                            }
-                            _ => {}
-                        }
-                    });
-                });
+                    },
+                );
             });
-        self.settings_scroll_y = scroll_out.state.offset.y;
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(t.antipause_desc)
+                    .size(10.5)
+                    .color(self.options.secondary_text()),
+            );
+
+            draw_h_divider(ui);
+        }
+    }
+
+    pub(crate) fn update_controls(&mut self, ui: &mut egui::Ui, t: &I18n) {
+        // 5. Обновления
+        ui.label(
+            RichText::new(t.settings_updates.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(self.options.secondary_text()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_sized(
+                    Vec2::new(165.0, 28.0),
+                    theme::outline_button(&t.btn_check_updates.to_uppercase(), theme::TEXT_PRIMARY),
+                )
+                .clicked()
+            {
+                self.updater.check_github_update();
+                self.add_log(t.log_update_checking);
+            }
+
+            match &self.updater.status {
+                UpdateStatus::Checking => {
+                    ui.label(
+                        RichText::new(t.checking_github)
+                            .size(11.0)
+                            .color(theme::BADGE_AMBER_TEXT),
+                    );
+                }
+                UpdateStatus::UpToDate => {
+                    ui.label(
+                        RichText::new(t.status_up_to_date)
+                            .size(11.0)
+                            .strong()
+                            .color(theme::ACTIVE_GREEN_TEXT),
+                    );
+                }
+                UpdateStatus::Available { version, .. } => {
+                    ui.label(
+                        RichText::new(t.available_short.replace("{}", version))
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgb(90, 195, 255)),
+                    );
+                }
+                UpdateStatus::Error(err) => {
+                    ui.label(
+                        RichText::new(format!("{} {}", t.error_prefix, err))
+                            .size(11.0)
+                            .color(theme::STOP_RED_BORDER),
+                    );
+                }
+                _ => {}
+            }
+        });
     }
 
     fn render_onboarding_modal(&mut self, ctx: &egui::Context, t: &I18n) {
@@ -2517,7 +2564,7 @@ impl GameFarmerApp {
                 egui::Frame::none()
                     .fill(theme::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
             )
             .show(ctx, |ui| {
@@ -2542,12 +2589,12 @@ impl GameFarmerApp {
                         let guide_frame = egui::Frame::none()
                             .fill(theme::BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
                         guide_frame.show(ui, |ui| {
                             ui.label(
                                 RichText::new(t.onboarding_how_title)
-                                    .size(10.0)
+                                    .size(11.0)
                                     .strong()
                                     .color(theme::TEXT_MUTED),
                             );
@@ -2561,7 +2608,7 @@ impl GameFarmerApp {
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(t.onboarding_mode_title)
-                                .size(10.0)
+                                .size(11.0)
                                 .strong()
                                 .color(theme::TEXT_MUTED),
                         );
@@ -2584,6 +2631,7 @@ impl GameFarmerApp {
                                 if mode == OperatingMode::PhoenixAdvanced {
                                     self.token_status = None;
                                     self.phoenix_verified_ready = false;
+                                    self.mask_private();
                                     self.show_phoenix_token_modal = true;
                                 } else {
                                     self.set_operating_mode(mode, ctx);
@@ -2598,7 +2646,7 @@ impl GameFarmerApp {
                     ui.spacing_mut().button_padding = Vec2::new(12.0, 0.0);
                     if ui
                         .add(
-                            theme::white_primary_button(t.onboarding_continue_btn)
+                            theme::primary_button(ui, t.onboarding_continue_btn)
                                 .min_size(Vec2::new(180.0, 32.0)),
                         )
                         .clicked()
@@ -2652,7 +2700,7 @@ impl GameFarmerApp {
                 egui::Frame::none()
                     .fill(theme::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(22.0, 16.0)),
             )
             .show(ctx, |ui| {
@@ -2686,13 +2734,13 @@ impl GameFarmerApp {
                         let steps_frame = egui::Frame::none()
                             .fill(theme::BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
                         steps_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(t.phoenix_modal_steps_title)
-                                        .size(10.0)
+                                        .size(11.0)
                                         .strong()
                                         .color(theme::TEXT_MUTED),
                                 );
@@ -2728,7 +2776,7 @@ impl GameFarmerApp {
                         let gallery_frame = egui::Frame::none()
                             .fill(theme::BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
                         gallery_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -2752,7 +2800,7 @@ impl GameFarmerApp {
                                         let is_cur = i == cur_idx;
                                         let lbl = (i + 1).to_string();
                                         let btn = if is_cur {
-                                            theme::white_primary_button(&lbl)
+                                            theme::primary_button(ui, &lbl)
                                         } else {
                                             theme::outline_button(&lbl, theme::TEXT_SECONDARY)
                                         };
@@ -2799,12 +2847,12 @@ impl GameFarmerApp {
                         let risks_frame = egui::Frame::none()
                             .fill(theme::BADGE_AMBER_BG)
                             .stroke(Stroke::new(1.0_f32, theme::BADGE_AMBER_BORDER))
-                            .rounding(Rounding::same(2.0))
+                            .rounding(Rounding::same(5.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
                         risks_frame.show(ui, |ui| {
                             ui.label(
                                 RichText::new(t.phoenix_modal_risks_title)
-                                    .size(10.0)
+                                    .size(11.0)
                                     .strong()
                                     .color(theme::BADGE_AMBER_TEXT),
                             );
@@ -2827,7 +2875,7 @@ impl GameFarmerApp {
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
                     let input_w = (ui.available_width() - 124.0).max(200.0);
@@ -2843,20 +2891,7 @@ impl GameFarmerApp {
                         self.token_input.retain(|c| c != '"' && c != '\'');
                         self.phoenix_verified_ready = false;
                     }
-                    let toggle_lbl = if self.token_revealed {
-                        t.token_hide_btn
-                    } else {
-                        t.token_show_btn
-                    };
-                    if ui
-                        .add(
-                            theme::outline_button(toggle_lbl, theme::TEXT_PRIMARY)
-                                .min_size(Vec2::new(116.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        self.token_revealed = !self.token_revealed;
-                    }
+                    self.reveal_control(ui, t);
                 });
 
                 ui.add_space(4.0);
@@ -2868,7 +2903,7 @@ impl GameFarmerApp {
                     );
                 } else if let Some((ok, status_msg)) = &self.token_status {
                     ui.label(
-                        RichText::new(status_msg)
+                        RichText::new(self.redact(status_msg))
                             .size(11.0)
                             .strong()
                             .color(if *ok {
@@ -2887,7 +2922,7 @@ impl GameFarmerApp {
                     if self.phoenix_verified_ready {
                         if ui
                             .add(
-                                theme::white_primary_button(t.phoenix_modal_done_btn)
+                                theme::primary_button(ui, t.phoenix_modal_done_btn)
                                     .min_size(Vec2::new(150.0, 30.0)),
                             )
                             .clicked()
@@ -2904,7 +2939,7 @@ impl GameFarmerApp {
                         if ui
                             .add_enabled(
                                 !token_busy && !trimmed.is_empty(),
-                                theme::white_primary_button(verify_lbl).min_size(Vec2::new(190.0, 30.0)),
+                                theme::primary_button(ui, verify_lbl).min_size(Vec2::new(190.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -2927,6 +2962,7 @@ impl GameFarmerApp {
                             .clicked()
                         {
                             self.pending_phoenix_activate = false;
+                            self.mask_private();
                             self.show_phoenix_token_modal = false;
                             self.phoenix_guide_zoomed = false;
                             self.set_operating_mode(OperatingMode::PhoenixAdvanced, ctx);
@@ -2977,7 +3013,7 @@ impl GameFarmerApp {
                     egui::Frame::none()
                         .fill(theme::BG_SURFACE)
                         .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                        .rounding(Rounding::same(2.0))
+                        .rounding(Rounding::same(5.0))
                         .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
                 )
                 .show(ctx, |ui| {
@@ -3033,6 +3069,7 @@ impl GameFarmerApp {
         if close_modal {
             self.pending_phoenix_activate = false;
             self.phoenix_verified_ready = false;
+            self.mask_private();
             self.show_phoenix_token_modal = false;
             self.phoenix_guide_zoomed = false;
         }
@@ -3066,7 +3103,7 @@ impl GameFarmerApp {
                 egui::Frame::none()
                     .fill(theme::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .rounding(Rounding::same(2.0))
+                    .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
             )
             .show(ctx, |ui| {
@@ -3127,7 +3164,7 @@ impl GameFarmerApp {
                     egui::ComboBox::from_id_salt("add_game_proc_picker")
                         .selected_text(
                             RichText::new(t.add_game_pick_proc_lbl)
-                                .size(10.0)
+                                .size(11.0)
                                 .color(theme::TEXT_SECONDARY),
                         )
                         .width(230.0)
@@ -3165,7 +3202,7 @@ impl GameFarmerApp {
                     if ui
                         .add_sized(
                             Vec2::new(180.0, 30.0),
-                            theme::white_primary_button(t.add_game_save_btn),
+                            theme::primary_button(ui, t.add_game_save_btn),
                         )
                         .clicked()
                     {
@@ -3203,7 +3240,7 @@ impl GameFarmerApp {
                     draw_h_divider(ui);
                     ui.label(
                         RichText::new(t.add_game_custom_list_title)
-                            .size(10.0)
+                            .size(11.0)
                             .strong()
                             .color(theme::TEXT_MUTED),
                     );
@@ -3268,7 +3305,7 @@ fn render_game_grid_card(
     let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(cell_w, card_h), egui::Sense::hover());
     let hovered = card_resp.hovered();
 
-    let bg = parallax_theme.card_surface_colors(hovered);
+    let bg = theme::catalog_fill(ui, parallax_theme.card_surface_colors(hovered));
     let highlight_border = if is_active {
         Some(theme::ACTIVE_GREEN_BORDER)
     } else if hovered {
@@ -3328,7 +3365,7 @@ fn render_game_grid_card(
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(top_left).size(10.0).monospace().color(top_color))
+                    egui::Label::new(RichText::new(top_left).size(11.0).monospace().color(top_color))
                         .truncate(),
                 );
             },
@@ -3437,7 +3474,7 @@ fn render_game_grid_card(
             t.btn_launch_card_m.replace("{}", &interval_minutes.to_string())
         };
         let launch_btn = if is_fav {
-            theme::white_primary_button(&launch_label)
+            theme::primary_button(ui, &launch_label)
         } else {
             theme::outline_button(&launch_label, theme::TEXT_PRIMARY)
         };
@@ -3474,7 +3511,7 @@ fn render_game_list_row(
     fav_to_toggle: &mut Option<String>,
     should_stop: &mut bool,
 ) {
-    let row_fill = parallax_theme.card_surface_colors(false);
+    let row_fill = theme::catalog_fill(ui, parallax_theme.card_surface_colors(false));
     let row_frame = egui::Frame::none()
         .fill(row_fill)
         .stroke(Stroke::new(1.0_f32, if is_active { theme::ACTIVE_GREEN_BORDER } else { theme::BORDER_SUBTLE }))
@@ -3500,7 +3537,7 @@ fn render_game_list_row(
                     t.btn_launch_row_m.replace("{}", &interval_minutes.to_string())
                 };
                 let btn = if is_fav {
-                    theme::white_primary_button(&label)
+                    theme::primary_button(ui, &label)
                 } else {
                     theme::outline_button(&label, theme::TEXT_PRIMARY)
                 };
@@ -3516,7 +3553,7 @@ fn render_game_list_row(
                 .to_uppercase();
             ui.label(
                 RichText::new(if exe_short.is_empty() { "IPC" } else { &exe_short })
-                    .size(9.5)
+                    .size(11.0)
                     .monospace()
                     .color(theme::TEXT_MUTED),
             );
@@ -3550,7 +3587,7 @@ fn render_game_list_row(
 
                     ui.label(
                         RichText::new(format!("#{}", row_idx + 1))
-                            .size(10.0)
+                            .size(11.0)
                             .monospace()
                             .color(theme::TEXT_MUTED),
                     );
@@ -3611,7 +3648,7 @@ fn draw_view_toggle_btn(ui: &mut egui::Ui, is_grid: bool, active: bool) -> egui:
         Rounding { nw: 0.0, sw: 0.0, ne: 2.0, se: 2.0 }
     };
     let bg = if active {
-        theme::WHITE_BTN_BG
+        ui.visuals().hyperlink_color
     } else if resp.hovered() {
         theme::BG_SURFACE_HOVER
     } else {
@@ -3740,7 +3777,7 @@ fn render_compact_slider<Num: egui::emath::Numeric>(
             ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
             let visuals = ui.visuals_mut();
             visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 62, 74);
-            visuals.selection.bg_fill = Color32::from_rgb(205, 210, 220);
+            visuals.selection.bg_fill = visuals.hyperlink_color;
             let mut slider = egui::Slider::new(value, range)
                 .clamping(egui::SliderClamping::Edits)
                 .trailing_fill(true);
@@ -3773,7 +3810,7 @@ fn render_active_batch_card(
         if hovered {
             parallax_theme.card_surface_colors(true)
         } else {
-            parallax_theme.quest_card_fill()
+            ui.visuals().faint_bg_color
         }
     } else if hovered {
         theme::BG_SURFACE_HOVER
@@ -3790,8 +3827,8 @@ fn render_active_batch_card(
 
     let draw_rect = card_rect.shrink(0.5);
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, Rounding::same(2.0), bg);
-    painter.rect_stroke(draw_rect, Rounding::same(2.0), Stroke::new(1.0_f32, border));
+    painter.rect_filled(draw_rect, Rounding::same(5.0), bg);
+    painter.rect_stroke(draw_rect, Rounding::same(5.0), Stroke::new(1.0_f32, border));
 
     let inner_rect = draw_rect.shrink2(Vec2::new(10.0, 8.0));
     let mut child_ui = ui.new_child(
@@ -3837,7 +3874,7 @@ fn render_active_batch_card(
             ui.add(
                 egui::Label::new(
                     RichText::new(status_text)
-                        .size(9.5)
+                        .size(11.0)
                         .color(if is_ipc_live { theme::ACTIVE_GREEN_TEXT } else { theme::TEXT_MUTED }),
                 )
                 .truncate(),
@@ -3882,7 +3919,7 @@ fn render_mode_card(
 ) -> bool {
     let prev_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     let hover_t = ui.ctx().animate_bool_with_time(id, prev_hovered, 0.16);
-    let base_fill = parallax_theme.quest_card_fill();
+    let base_fill = ui.visuals().faint_bg_color;
     let hover_fill = if parallax_theme.is_enabled() {
         parallax_theme.card_surface_colors(true)
     } else {
@@ -3901,7 +3938,7 @@ fn render_mode_card(
             if selected || prev_hovered { 1.25_f32 } else { 1.0_f32 },
             border,
         ))
-        .rounding(Rounding::same(2.0))
+        .rounding(Rounding::same(5.0))
         .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
     let mut radio_clicked = false;
@@ -3937,4 +3974,208 @@ fn render_mode_card(
     ui.ctx().data_mut(|d| d.insert_temp(id, hovered));
 
     resp.clicked() || radio_clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape_uses_texture(shape: &egui::Shape, tex_id: egui::TextureId) -> bool {
+        match shape {
+            egui::Shape::Mesh(mesh) => mesh.texture_id == tex_id,
+            egui::Shape::Rect(rect) => rect.fill_texture_id == tex_id,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| shape_uses_texture(s, tex_id)),
+            _ => false,
+        }
+    }
+
+    fn has_texture_mesh(shapes: &[egui::epaint::ClippedShape], tex_id: egui::TextureId) -> bool {
+        shapes.iter().any(|cs| shape_uses_texture(&cs.shape, tex_id))
+    }
+
+    fn click_text_pos(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn grid_and_list_preserve_cover_texture_and_allow_selecting_uncovered_game() {
+        let dir = std::env::temp_dir().join(format!(
+            "dgf_grid_list_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_micros()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let covered_id = "1442737721201393726";
+        let missing_id = "999000111222333444";
+        let png = include_bytes!("../assets/petitplanet_icon.png");
+        std::fs::write(dir.join(format!("{covered_id}.png")), png).unwrap();
+
+        let mut cache = crate::icon_cache::IconCache::with_dir(Default::default(), dir.clone());
+        let ctx = egui::Context::default();
+        let start = std::time::Instant::now();
+        let tex_id = loop {
+            cache.ensure_requested(covered_id);
+            cache.poll(&ctx);
+            if let Some(tex) = cache.get_texture(covered_id) {
+                break tex.id();
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "icon texture did not load");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+
+        let t = crate::i18n::get_i18n(Language::En);
+        let parallax_theme = crate::parallax::ParallaxTheme::default();
+        let mut view_mode = GameViewMode::Grid;
+
+        // Render both games in Grid, click the real List toggle, then click back to Grid.
+        for (step, target_mode) in [
+            (0usize, GameViewMode::Grid),
+            (1, GameViewMode::List),
+            (2, GameViewMode::Grid),
+        ] {
+            if step > 0 {
+                let mut grid_rect: Option<egui::Rect> = None;
+                let mut list_rect: Option<egui::Rect> = None;
+                for phase in 0..3 {
+                    let mut events = Vec::new();
+                    if phase > 0 {
+                        let pos = if target_mode == GameViewMode::List {
+                            list_rect.expect("list toggle visible").center()
+                        } else {
+                            grid_rect.expect("grid toggle visible").center()
+                        };
+                        events.push(egui::Event::PointerMoved(pos));
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: phase == 1,
+                            modifiers: Default::default(),
+                        });
+                    }
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(640.0, 480.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                ui.horizontal(|ui| {
+                                    let g = draw_view_toggle_btn(ui, true, view_mode == GameViewMode::Grid);
+                                    grid_rect = Some(g.rect);
+                                    if g.clicked() {
+                                        view_mode = GameViewMode::Grid;
+                                    }
+                                    let l = draw_view_toggle_btn(ui, false, view_mode == GameViewMode::List);
+                                    list_rect = Some(l.rect);
+                                    if l.clicked() {
+                                        view_mode = GameViewMode::List;
+                                    }
+                                });
+                            });
+                        },
+                    );
+                }
+            }
+            assert_eq!(view_mode, target_mode);
+            for (game_id, game_name, expect_tex) in [
+                (covered_id, "0 Degrees", true),
+                (missing_id, "No Cover Sample", false),
+            ] {
+                let mut launch_btn_pos = None;
+                let mut launched = None;
+                for phase in 0..3 {
+                    let mut events = Vec::new();
+                    if phase > 0 {
+                        let pos = launch_btn_pos.expect("launch button visible");
+                        events.push(egui::Event::PointerMoved(pos));
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: phase == 1,
+                            modifiers: Default::default(),
+                        });
+                    }
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(640.0, 480.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let mut fav = None;
+                                let mut stop = false;
+                                let mut borders = Vec::new();
+                                let icon_tex = cache.get_texture(game_id);
+                                if view_mode == GameViewMode::Grid {
+                                    render_game_grid_card(
+                                        ui,
+                                        &t,
+                                        260.0,
+                                        196.0,
+                                        game_name,
+                                        "sample.exe",
+                                        game_id,
+                                        false,
+                                        false,
+                                        15,
+                                        parallax_theme,
+                                        icon_tex,
+                                        None,
+                                        &mut launched,
+                                        &mut fav,
+                                        &mut stop,
+                                        &mut borders,
+                                    );
+                                } else {
+                                    render_game_list_row(
+                                        ui,
+                                        &t,
+                                        560.0,
+                                        44.0,
+                                        0,
+                                        game_name,
+                                        "sample.exe",
+                                        game_id,
+                                        false,
+                                        false,
+                                        15,
+                                        parallax_theme,
+                                        icon_tex,
+                                        &mut launched,
+                                        &mut fav,
+                                        &mut stop,
+                                    );
+                                }
+                            });
+                        },
+                    );
+                    if phase == 0 {
+                        assert_eq!(has_texture_mesh(&out.shapes, tex_id), expect_tex);
+                        launch_btn_pos = click_text_pos(&out.shapes, "15");
+                    }
+                }
+                assert_eq!(
+                    launched.as_ref().map(|(n, _, id)| (n.as_str(), id.as_str())),
+                    Some((game_name, game_id))
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

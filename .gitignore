@@ -37,6 +37,10 @@ icon_cache/
 # ==========================================
 settings.json
 settings.corrupt-*.json
+activity.json
+preferences-backup.json
+preferences-previous.json
+profile-[123].json
 update_check.json
 run_log.txt
 *.log

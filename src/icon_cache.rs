@@ -10,6 +10,7 @@ use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
 mod maintenance;
+mod stores;
 use maintenance::{Maintenance, valid_png, numeric_id};
 
 const PETIT_PLANET_APP_ID: &str = "1555078804370890823";
@@ -17,10 +18,13 @@ const PETIT_PLANET_ICON_PNG: &[u8] = include_bytes!("../assets/petitplanet_icon.
 const WORKER_COUNT: usize = 4;
 const QUEUE_LIMIT: usize = 256;
 const TRANSIENT_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
-const NONE_MARKER_V2: &[u8] = b"v2";
+const NONE_MARKER: &[u8] = b"v3";
+const MISS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppIconMeta {
+    #[serde(skip)]
+    pub public_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +51,11 @@ fn persist_png_bytes(png_path: &Path, bytes: &[u8]) {
 }
 
 fn normalize_to_square_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 || width.saturating_mul(height) > 4096 * 4096 {
+        return None;
+    }
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -107,8 +116,8 @@ fn fetch_image_bytes(url: &str, timeout_secs: u64) -> HttpBytesOutcome {
     match resp {
         Ok(r) => {
             let mut bytes = Vec::new();
-            if std::io::Read::read_to_end(&mut r.into_reader(), &mut bytes).is_ok()
-                && !bytes.is_empty()
+            if std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 4 * 1024 * 1024 + 1), &mut bytes).is_ok()
+                && !bytes.is_empty() && bytes.len() <= 4 * 1024 * 1024
             {
                 HttpBytesOutcome::Ok(bytes)
             } else {
@@ -166,7 +175,7 @@ impl IconCache {
         Self::with_dir(initial_meta, cache_dir)
     }
 
-    fn with_dir(initial_meta: HashMap<String, AppIconMeta>, cache_dir: PathBuf) -> Self {
+    pub(crate) fn with_dir(initial_meta: HashMap<String, AppIconMeta>, cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
 
         let meta_map = Arc::new(RwLock::new(initial_meta));
@@ -237,19 +246,25 @@ impl IconCache {
     pub fn update_remote_meta(&mut self, new_meta: HashMap<String, AppIconMeta>) {
         self.maintenance.dirty = true;
         if let Ok(mut guard) = self.meta_map.write() {
-            for (k, v) in &new_meta {
-                if !self.maintenance.exclusive() && numeric_id(k) && (v.icon_hash.is_some() || v.cover_image_hash.is_some() || v.steam_id.is_some()) {
-                    let none_file = self.cache_dir.join(format!("{}.none", k));
-                    if none_file.exists() {
-                        let _ = std::fs::remove_file(none_file);
+            for (id, mut meta) in new_meta {
+                if !numeric_id(&id) { continue; }
+                if let Some(old) = guard.get(&id) {
+                    // A manual lookup only supplies an icon hash.
+                    if meta.public_title.is_none() {
+                        meta.public_title.clone_from(&old.public_title);
+                        meta.cover_image_hash.clone_from(&old.cover_image_hash);
+                        meta.steam_id.clone_from(&old.steam_id);
                     }
+                    if old == &meta { continue; }
                 }
+                let has_source = meta.icon_hash.is_some() || meta.cover_image_hash.is_some() || meta.steam_id.is_some();
+                if has_source && !self.maintenance.exclusive() {
+                    let _ = std::fs::remove_file(self.cache_dir.join(format!("{id}.none")));
+                    self.retry_after.remove(&id);
+                }
+                guard.insert(id, meta);
             }
-            *guard = new_meta;
         }
-        self.retry_after.clear();
-        self.textures.retain(|_, v| v.is_some());
-        self.requested.retain(|id| self.textures.contains_key(id));
     }
 
     /// Запрашивает текстуру и описание игры, если она ещё не загружена.
@@ -295,10 +310,10 @@ impl IconCache {
                 }
             }
 
-            if res.retryable && res.png_bytes.is_none() {
+            if res.png_bytes.is_none() {
                 self.requested.remove(&res.app_id);
                 self.retry_after
-                    .insert(res.app_id, Instant::now() + TRANSIENT_RETRY_COOLDOWN);
+                    .insert(res.app_id, Instant::now() + if res.retryable { TRANSIENT_RETRY_COOLDOWN } else { MISS_TTL });
                 continue;
             }
 
@@ -351,7 +366,7 @@ fn decode_image_to_texture(ctx: &egui::Context, app_id: &str, bytes: &[u8]) -> O
     ))
 }
 
-fn try_discord_icon_url(
+fn try_icon_url(
     url: &str,
     png_path: &Path,
     none_path: &Path,
@@ -400,7 +415,7 @@ fn try_steam_fallback(
         ),
     ];
     for url in &urls {
-        if let Some(res) = try_discord_icon_url(
+        if let Some(res) = try_icon_url(
             url,
             png_path,
             none_path,
@@ -412,6 +427,12 @@ fn try_steam_fallback(
         }
     }
     None
+}
+
+fn fresh_miss(path: &Path) -> bool {
+    path.metadata().and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|age| age < MISS_TTL)
+        && std::fs::read(path).is_ok_and(|b| b == NONE_MARKER)
 }
 
 fn fetch_or_load_cached_with_meta(
@@ -447,8 +468,7 @@ fn fetch_or_load_cached_with_meta(
         if let Some(res) = fallback_fetch_result(&png_path, &none_path, app_id, cached_desc.clone()) {
             return res;
         }
-        // Уважаем только маркеры v2; старые пустые .none перепроверяем новым каскадом
-        if std::fs::read(&none_path).is_ok_and(|b| b == NONE_MARKER_V2) {
+        if fresh_miss(&none_path) {
             return FetchResult {
                 app_id: app_id.to_string(),
                 png_bytes: None,
@@ -467,7 +487,7 @@ fn fetch_or_load_cached_with_meta(
             "https://cdn.discordapp.com/app-icons/{}/{}.png?size=128",
             app_id, icon_hash
         );
-        if let Some(res) = try_discord_icon_url(
+        if let Some(res) = try_icon_url(
             &cdn_url,
             &png_path,
             &none_path,
@@ -498,7 +518,7 @@ fn fetch_or_load_cached_with_meta(
                         "https://cdn.discordapp.com/app-icons/{}/{}.png?size=128",
                         app_id, icon_hash
                     );
-                    if let Some(res) = try_discord_icon_url(
+                    if let Some(res) = try_icon_url(
                         &cdn_url,
                         &png_path,
                         &none_path,
@@ -526,7 +546,7 @@ fn fetch_or_load_cached_with_meta(
             "https://cdn.discordapp.com/app-icons/{}/{}.png?size=128",
             app_id, cover_hash
         );
-        if let Some(res) = try_discord_icon_url(
+        if let Some(res) = try_icon_url(
             &cover_url,
             &png_path,
             &none_path,
@@ -557,8 +577,14 @@ fn fetch_or_load_cached_with_meta(
         return res;
     }
 
+    if let Some(url) = stores::store_image(app_id, meta_opt, &mut transient_err) {
+        if let Some(res) = try_icon_url(&url, &png_path, &none_path, app_id, description.clone(), &mut transient_err) {
+            return res;
+        }
+    }
+
     if !transient_err {
-        let _ = std::fs::write(&none_path, NONE_MARKER_V2);
+        let _ = std::fs::write(&none_path, NONE_MARKER);
     }
 
     FetchResult {
@@ -572,6 +598,36 @@ fn fetch_or_load_cached_with_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_or_expired_negative_entries_are_rechecked() {
+        let path = std::env::temp_dir().join(format!("miss-{}.none", std::process::id()));
+        std::fs::write(&path, b"v2").unwrap();
+        assert!(!fresh_miss(&path));
+        std::fs::write(&path, NONE_MARKER).unwrap();
+        assert!(fresh_miss(&path));
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::SystemTime::now() - MISS_TTL - Duration::from_secs(2)).unwrap();
+        assert!(!fresh_miss(&path));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn manual_icon_does_not_replace_catalog() {
+        let dir = std::env::temp_dir().join(format!("icon-merge-{}", std::process::id()));
+        let mut cache = IconCache::with_dir(HashMap::new(), dir.clone());
+        let meta = AppIconMeta { public_title: Some("Catalog".into()), steam_id: Some("12".into()), ..Default::default() };
+        cache.update_remote_meta(HashMap::from([("1".into(), meta.clone()), ("2".into(), meta)]));
+        cache.update_remote_meta(HashMap::from([("1".into(), AppIconMeta {
+            icon_hash: Some("abc".into()), ..Default::default()
+        })]));
+        let map = cache.meta_map.read().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["1"].icon_hash.as_deref(), Some("abc"));
+        assert_eq!(map["1"].steam_id.as_deref(), Some("12"));
+        assert_eq!(map["1"].public_title.as_deref(), Some("Catalog"));
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn embedded_fallback_replaces_stale_none_marker_and_persists_png() {
@@ -607,5 +663,88 @@ mod tests {
         assert_eq!(decoded.width(), decoded.height());
         assert_eq!(decoded.width(), 100);
         assert!(normalized.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn valid_cached_png_skips_network_even_with_fresh_miss_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "dgf_offline_png_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_micros()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let app_id = "1442737721201393726";
+        std::fs::write(dir.join(format!("{app_id}.png")), PETIT_PLANET_ICON_PNG).unwrap();
+        std::fs::write(dir.join(format!("{app_id}.none")), NONE_MARKER).unwrap();
+
+        let start = Instant::now();
+        let res = fetch_or_load_cached_with_meta(&dir, app_id, None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(res.app_id, app_id);
+        assert_eq!(res.png_bytes.as_deref(), Some(PETIT_PLANET_ICON_PNG));
+        assert!(!res.retryable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_http_failure_retries_without_writing_none_marker() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dgf_transient_retry_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_micros()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if attempt == 0 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PETIT_PLANET_ICON_PNG.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(PETIT_PLANET_ICON_PNG).unwrap();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/cover.png");
+        let app_id = "1442737721201393726";
+        let png_path = dir.join(format!("{app_id}.png"));
+        let none_path = dir.join(format!("{app_id}.none"));
+
+        let mut transient_err = false;
+        let first = try_icon_url(&url, &png_path, &none_path, app_id, None, &mut transient_err);
+        assert!(first.is_none());
+        assert!(transient_err);
+        assert!(!none_path.exists());
+        assert!(!png_path.exists());
+
+        let mut retry_transient = false;
+        let second = try_icon_url(&url, &png_path, &none_path, app_id, None, &mut retry_transient);
+        let res = second.expect("retry should recover PNG");
+        assert!(!retry_transient);
+        assert!(!res.retryable);
+        assert!(res.png_bytes.as_deref().is_some_and(valid_png));
+        assert!(png_path.exists());
+        assert!(!none_path.exists());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

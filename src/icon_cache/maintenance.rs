@@ -191,6 +191,14 @@ impl IconCache {
         m.running = None;
     }
 
+    pub(crate) fn cache_summary(&self) -> Option<(usize,u64)> {
+        self.maintenance.report.as_ref().map(|(_,r)|(r.icons,r.bytes))
+    }
+
+    pub(crate) fn scan_size(&mut self,ctx:egui::Context) {
+        self.start_maintenance(Operation::Scan,ctx);
+    }
+
     pub(crate) fn settings_ui(&mut self, ui: &mut egui::Ui, lang: Language) {
         let [title, count, scan, repair, clear, confirm, cancel, working, restored, removed, errors, hint] =
             match lang {
@@ -278,7 +286,7 @@ impl IconCache {
         } else if m.confirm {
             ui.label(hint);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(theme::white_primary_button(confirm)).clicked() {
+                if ui.add(theme::primary_button(ui, confirm)).clicked() {
                     action = Some(Operation::Clear);
                 }
                 if ui

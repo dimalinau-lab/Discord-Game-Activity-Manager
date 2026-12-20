@@ -9,6 +9,9 @@ use tray_icon::{
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum TrayAction {
+    Settings,
+    Statistics,
+    Sound,
     Show,
     Hide,
     NextGame,
@@ -109,6 +112,13 @@ impl TrayManager {
 
                 let t = crate::get_i18n(initial_lang);
                 let tray_menu = Menu::new();
+                let labels = crate::dashboard::tray_labels(initial_lang);
+                let settings = MenuItem::new(labels[0], true, None);
+                let stats = MenuItem::new(labels[1], true, None);
+                let sound = MenuItem::new(labels[2], true, None);
+                let settings_id = settings.id().clone();
+                let stats_id = stats.id().clone();
+                let sound_id = sound.id().clone();
                 let show_item = MenuItem::new(t.tray_show, true, None);
                 let hide_item = MenuItem::new(t.tray_hide, true, None);
                 let next_item = MenuItem::new(t.tray_next, true, None);
@@ -124,6 +134,7 @@ impl TrayManager {
                 if let Err(e) = tray_menu.append_items(&[
                     &show_item,
                     &hide_item,
+                    &settings, &stats, &sound,
                     &PredefinedMenuItem::separator(),
                     &next_item,
                     &stop_item,
@@ -174,7 +185,13 @@ impl TrayManager {
                 let shutdown_menu = Arc::clone(&shutdown_clone);
                 let hidden_quit_menu = Arc::clone(&hidden_quit_clone);
                 MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                    if event.id == show_id {
+                    if event.id == settings_id || event.id == stats_id {
+                        let _ = tx_menu.send(if event.id == settings_id { TrayAction::Settings } else { TrayAction::Statistics });
+                        crate::wake_and_show_window(main_hwnd, &ctx_menu);
+                    } else if event.id == sound_id {
+                        let _ = tx_menu.send(TrayAction::Sound);
+                        ctx_menu.request_repaint();
+                    } else if event.id == show_id {
                         let _ = tx_menu.send(TrayAction::Show);
                         crate::wake_and_show_window(main_hwnd, &ctx_menu);
                     } else if event.id == hide_id {
@@ -204,7 +221,7 @@ impl TrayManager {
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::UI::Shell::{
-                        Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD,
+                        Shell_NotifyIconW, NIIF_INFO, NIIF_NOSOUND, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD,
                         NIM_DELETE, NOTIFYICONDATAW,
                     };
                     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -245,6 +262,10 @@ impl TrayManager {
                         if let Ok(mut pending_l) = pending_lang_clone.lock() {
                             if let Some(lang) = pending_l.take() {
                                 let tl = crate::get_i18n(lang);
+                                let labels = crate::dashboard::tray_labels(lang);
+                                settings.set_text(labels[0]);
+                                stats.set_text(labels[1]);
+                                sound.set_text(labels[2]);
                                 show_item.set_text(tl.tray_show);
                                 hide_item.set_text(tl.tray_hide);
                                 next_item.set_text(tl.tray_next);
@@ -264,7 +285,7 @@ impl TrayManager {
                                     }
                                     nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
                                     nid.hIcon = LoadIconW(0, IDI_INFORMATION);
-                                    nid.dwInfoFlags = NIIF_INFO;
+                                    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
                                     copy_utf16(&mut nid.szTip, "Discord Game Activity Manager");
                                     copy_utf16(&mut nid.szInfoTitle, &title);
                                     copy_utf16(&mut nid.szInfo, &body);

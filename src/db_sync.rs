@@ -288,13 +288,12 @@ fn parse_detectable_payload(apps: Vec<DetectableApp>) -> (Vec<DbGame>, HashMap<S
             .map(|s| s.id.trim().to_string());
 
         let meta = AppIconMeta {
+            public_title: Some(name.clone()),
             icon_hash: non_empty_opt(app.icon_hash),
             cover_image_hash: non_empty_opt(app.cover_image_hash),
             steam_id,
         };
-        if meta.icon_hash.is_some() || meta.cover_image_hash.is_some() || meta.steam_id.is_some() {
-            icon_meta.insert(id.clone(), meta);
-        }
+        icon_meta.insert(id.clone(), meta);
 
         remote_games.push(DbGame { name, exe, id });
     }
@@ -419,7 +418,7 @@ mod tests {
         assert_eq!(m.icon_hash.as_deref(), Some("abc123"));
         assert_eq!(m.cover_image_hash.as_deref(), Some("cov456"));
         assert_eq!(m.steam_id.as_deref(), Some("440"));
-        assert!(!meta.contains_key("1002"));
+        assert_eq!(meta["1002"].public_title.as_deref(), Some(games[1].name.as_str()));
     }
 
     #[test]

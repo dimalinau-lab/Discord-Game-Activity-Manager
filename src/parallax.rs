@@ -119,16 +119,6 @@ impl ParallaxTheme {
         }
     }
 
-    pub fn quest_panel_fill(self) -> Color32 {
-        match self {
-            Self::ZzzPhoenix => Color32::from_rgba_unmultiplied(8, 6, 10, 102),
-            Self::EndfieldKay => Color32::from_rgba_unmultiplied(6, 10, 8, 104),
-            Self::ObsidianPhoenix => Color32::from_rgba_unmultiplied(6, 8, 12, 138),
-            Self::Tsaritsa => Color32::from_rgba_unmultiplied(6, 9, 15, 142),
-            Self::Off => crate::theme::BG_SURFACE,
-        }
-    }
-
     pub fn quest_card_fill(self) -> Color32 {
         match self {
             Self::ZzzPhoenix => Color32::from_rgba_unmultiplied(8, 7, 12, 142),
@@ -315,7 +305,7 @@ impl ParallaxBackdrop {
                 tex.id(),
                 layer_rect,
                 UV_FULL,
-                Color32::from_rgba_unmultiplied(255, 255, 255, spec.alpha),
+                Color32::from_rgba_unmultiplied(255, 255, 255, if idx == 3 { spec.alpha / 3 } else { spec.alpha }),
             );
         }
     }

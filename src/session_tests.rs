@@ -352,6 +352,17 @@ fn windows_tray_stop_and_expiry_work_without_paint() {
     assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
     tx.send(tray::TrayAction::Show).unwrap();
     wait_until(|a| !a.is_hidden_to_tray);
+    runtime.state.lock().unwrap().hide_to_tray(&egui::Context::default());
+    tx.send(tray::TrayAction::Sound).unwrap();
+    tx.send(tray::TrayAction::Statistics).unwrap();
+    wait_until(|a| !a.is_hidden_to_tray && a.options.sound && a.app_mode == AppMode::Statistics);
+    tx.send(tray::TrayAction::Settings).unwrap();
+    {
+        let mut app = runtime.state.lock().unwrap();
+        frame(&mut app);
+        assert_eq!(app.app_mode, AppMode::Settings);
+        assert_eq!(app.prev_mode, AppMode::Statistics);
+    }
     drop(runtime);
     unsafe {
         DestroyWindow(hwnd);
@@ -369,4 +380,43 @@ fn safe_mode_stops_optional_account_worker_without_killing_local_session() {
     assert!(stop.load(Ordering::Acquire));
     assert_eq!(app.session.kind(), Some(RunKind::Single));
     assert!(app.discord_token.is_none());
+}
+
+#[test]
+fn rotation_controls_fit_and_preserve_values() {
+    let mut app = offline_app();
+    let ctx = egui::Context::default();
+    app.batch_size = 11;
+    for lang in [Language::Ru, Language::Uk, Language::En] {
+        app.language = lang;
+        for width in [300., 530., 612.] {
+            for minutes in [5, 16, 60] {
+                app.interval_minutes = minutes;
+                let output = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 16., 800.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(width);
+                        app.rotation_controls(ui, &get_i18n(lang));
+                        assert!(ui.min_rect().width() <= width + 1., "{width} -> {}", ui.min_rect().width());
+                    });
+                });
+                let preset_rows: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        if ["4", "6", "8", "12", "16"].contains(&t.galley.text()) {
+                            return Some(t.pos.y);
+                        }
+                    }
+                    None
+                }).collect();
+                assert!(preset_rows.len() >= 5);
+                let last = &preset_rows[preset_rows.len()-5..];
+                assert!(last.iter().all(|y| (y-last[0]).abs() < 2.0));
+                assert_eq!(app.interval_minutes, minutes);
+                assert_eq!(app.batch_size, 11);
+                assert!(app.session.kind().is_none());
+            }
+        }
+    }
 }
